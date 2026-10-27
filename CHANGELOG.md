@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.2.6] - 2026-10-27
+
+### Features
+
+- *(push)* Skip subscriptions that muted the reminder's calendar
+
 ## [0.2.5] - 2026-10-19
 
 ### Features
