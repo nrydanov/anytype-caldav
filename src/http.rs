@@ -183,6 +183,17 @@ async fn reader(state: &AppState, headers: &HeaderMap) -> Option<crate::caldav::
     reader
 }
 
+/// The body of an authorized subscribe: the browser's subscription and the
+/// calendars it is not to be reminded from. A client that predates `muted`
+/// mutes nothing.
+#[derive(serde::Deserialize)]
+struct Subscribe {
+    #[serde(flatten)]
+    subscription: BrowserSubscription,
+    #[serde(default)]
+    muted: Vec<String>,
+}
+
 async fn authorized_subscribe(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -193,8 +204,11 @@ async fn authorized_subscribe(
     let Some(reader) = reader(&state, &headers).await else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    let subscription: BrowserSubscription = match serde_json::from_str(&body) {
-        Ok(subscription) => subscription,
+    let Subscribe {
+        subscription,
+        muted,
+    } = match serde_json::from_str(&body) {
+        Ok(subscribe) => subscribe,
         Err(err) => {
             warn!(error = %err, "push subscription body is not a subscription");
             return (StatusCode::UNPROCESSABLE_ENTITY, "not a push subscription").into_response();
@@ -212,7 +226,15 @@ async fn authorized_subscribe(
     let Some(push) = &state.push else {
         return (StatusCode::NOT_FOUND, "push is disabled").into_response();
     };
-    match push.store_of(subscription, person) {
+    // A calendar is named by the last segment of its path, so a client that
+    // sends the whole URL is understood as well.
+    let muted: Vec<String> = muted
+        .iter()
+        .filter_map(|calendar| calendar.trim_end_matches('/').rsplit('/').next())
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect();
+    match push.store_of(subscription, person, &muted) {
         Ok(()) => (StatusCode::NO_CONTENT, "").into_response(),
         Err(err) => {
             error!(error = %err, "cannot store push subscription");
@@ -251,7 +273,7 @@ async fn send_test(state: &AppState, assignees: Option<&[String]>) -> Response {
         tag: Some("test".to_string()),
         day: None,
     };
-    let (delivered, attempted) = push.notify(&notification, assignees).await;
+    let (delivered, attempted) = push.notify(&notification, assignees, &[]).await;
     Json(serde_json::json!({ "delivered": delivered, "subscriptions": attempted })).into_response()
 }
 

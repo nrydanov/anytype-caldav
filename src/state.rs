@@ -161,6 +161,24 @@ impl StateStore {
                 })?;
         }
 
+        // The calendars whose reminders this subscription turned off, as a
+        // JSON array of collection names. Added like `person`.
+        let has_muted = connection
+            .prepare("SELECT 1 FROM pragma_table_info('subscriptions') WHERE name = 'muted'")
+            .and_then(|mut statement| statement.exists([]))
+            .map_err(|source| StateError::Open {
+                path: path.display().to_string(),
+                source,
+            })?;
+        if !has_muted {
+            connection
+                .execute_batch("ALTER TABLE subscriptions ADD COLUMN muted TEXT")
+                .map_err(|source| StateError::Open {
+                    path: path.display().to_string(),
+                    source,
+                })?;
+        }
+
         // What a generated meeting held when the generator last wrote it; a
         // meeting that still holds it was changed by nobody. Added like
         // `person`.
@@ -208,47 +226,58 @@ impl StateStore {
         &self,
         subscription: &BrowserSubscription,
     ) -> Result<(), StateError> {
-        self.upsert_subscription_of(subscription, None)
+        self.upsert_subscription_of(subscription, None, &[])
     }
 
     /// `person` is who subscribed, when they signed in with an account of
     /// their own; such a subscription receives only that person's reminders.
+    /// `muted` are the calendars it receives no reminders from.
     pub fn upsert_subscription_of(
         &self,
         subscription: &BrowserSubscription,
         person: Option<&str>,
+        muted: &[String],
     ) -> Result<(), StateError> {
+        let muted = (!muted.is_empty())
+            .then(|| serde_json::to_string(muted).expect("a list of strings serializes"));
         self.connection()?.execute(
-            "INSERT INTO subscriptions (endpoint, p256dh, auth, updated_at_ms, person)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO subscriptions (endpoint, p256dh, auth, updated_at_ms, person, muted)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(endpoint) DO UPDATE SET
                 p256dh = excluded.p256dh,
                 auth = excluded.auth,
                 updated_at_ms = excluded.updated_at_ms,
-                person = excluded.person",
+                person = excluded.person,
+                muted = excluded.muted",
             params![
                 subscription.endpoint,
                 subscription.keys.p256dh,
                 subscription.keys.auth,
                 Utc::now().timestamp_millis(),
                 person,
+                muted,
             ],
         )?;
         Ok(())
     }
 
-    /// The subscriptions a reminder of a task with these assignees goes to:
-    /// everyone who subscribed as nobody in particular, and the assignees'.
+    /// The subscriptions a reminder goes to. `assignees` are the people a
+    /// task belongs to: everyone who subscribed as nobody in particular gets
+    /// it, and the assignees'; `None` reaches everyone. `calendars` are the
+    /// collections the reminder is served in, and a subscription that muted
+    /// any of them does not get it.
     pub fn subscriptions_reaching(
         &self,
-        assignees: &[String],
+        assignees: Option<&[String]>,
+        calendars: &[String],
     ) -> Result<Vec<BrowserSubscription>, StateError> {
         let connection = self.connection()?;
         let mut statement = connection.prepare(
-            "SELECT endpoint, p256dh, auth, person FROM subscriptions ORDER BY endpoint",
+            "SELECT endpoint, p256dh, auth, person, muted FROM subscriptions ORDER BY endpoint",
         )?;
         let rows = statement.query_map([], |row| {
             let person: Option<String> = row.get(3)?;
+            let muted: Option<String> = row.get(4)?;
             Ok((
                 BrowserSubscription {
                     endpoint: row.get(0)?,
@@ -258,13 +287,26 @@ impl StateStore {
                     },
                 },
                 person,
+                muted,
             ))
         })?;
         Ok(rows
             .collect::<Result<Vec<_>, _>>()?
             .into_iter()
-            .filter(|(_, person)| person.as_ref().is_none_or(|p| assignees.contains(p)))
-            .map(|(subscription, _)| subscription)
+            .filter(|(_, person, _)| match (assignees, person) {
+                (Some(assignees), Some(person)) => assignees.contains(person),
+                _ => true,
+            })
+            .filter(|(_, _, muted)| {
+                // A list that does not parse mutes nothing: a reminder too
+                // many is better than one lost.
+                let muted: Vec<String> = muted
+                    .as_deref()
+                    .and_then(|muted| serde_json::from_str(muted).ok())
+                    .unwrap_or_default();
+                !calendars.iter().any(|calendar| muted.contains(calendar))
+            })
+            .map(|(subscription, _, _)| subscription)
             .collect())
     }
 
@@ -566,16 +608,16 @@ mod tests {
             .upsert_subscription(&at("https://push/everything"))
             .unwrap();
         store
-            .upsert_subscription_of(&at("https://push/alice"), Some("alice"))
+            .upsert_subscription_of(&at("https://push/alice"), Some("alice"), &[])
             .unwrap();
         store
-            .upsert_subscription_of(&at("https://push/bob"), Some("bob"))
+            .upsert_subscription_of(&at("https://push/bob"), Some("bob"), &[])
             .unwrap();
 
         let reached = |assignees: &[&str]| -> Vec<String> {
             let assignees: Vec<String> = assignees.iter().map(|id| id.to_string()).collect();
             store
-                .subscriptions_reaching(&assignees)
+                .subscriptions_reaching(Some(&assignees), &[])
                 .unwrap()
                 .into_iter()
                 .map(|s| s.endpoint)
@@ -587,6 +629,46 @@ mod tests {
         );
         assert_eq!(reached(&[]), ["https://push/everything"]);
         assert_eq!(store.subscriptions().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_subscription_is_not_reached_from_a_calendar_it_muted() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(&dir.path().join("state.sqlite3")).unwrap();
+        let at = |endpoint: &str| BrowserSubscription {
+            endpoint: endpoint.into(),
+            ..subscription("key", "auth")
+        };
+        store
+            .upsert_subscription(&at("https://push/everything"))
+            .unwrap();
+        store
+            .upsert_subscription_of(&at("https://push/quiet"), None, &["events".into()])
+            .unwrap();
+
+        let reached = |calendars: &[&str]| -> Vec<String> {
+            let calendars: Vec<String> = calendars.iter().map(|c| c.to_string()).collect();
+            store
+                .subscriptions_reaching(None, &calendars)
+                .unwrap()
+                .into_iter()
+                .map(|s| s.endpoint)
+                .collect()
+        };
+        assert_eq!(reached(&["events"]), ["https://push/everything"]);
+        assert_eq!(
+            reached(&["tasks", "tasks-unassigned"]),
+            ["https://push/everything", "https://push/quiet"]
+        );
+
+        // Subscribing again replaces the list.
+        store
+            .upsert_subscription_of(&at("https://push/quiet"), None, &[])
+            .unwrap();
+        assert_eq!(
+            reached(&["events"]),
+            ["https://push/everything", "https://push/quiet"]
+        );
     }
 
     /// A file written before subscriptions knew who made them.
@@ -608,7 +690,7 @@ mod tests {
             .unwrap();
         for _ in 0..2 {
             let store = StateStore::open(&path).unwrap();
-            assert_eq!(store.subscriptions_reaching(&[]).unwrap().len(), 1);
+            assert_eq!(store.subscriptions_reaching(None, &[]).unwrap().len(), 1);
         }
     }
 

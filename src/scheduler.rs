@@ -50,11 +50,14 @@ pub trait NotificationSink: Send + Sync + 'static {
     /// `assignees` are the people the task belongs to: a subscription made by
     /// a person receives it only when they are among them. `None` reaches
     /// every subscription: an event belongs to nobody in particular, and its
-    /// calendar is the same for everyone in the space.
+    /// calendar is the same for everyone in the space. `calendars` are the
+    /// collections the reminder is served in: a subscription that muted one of
+    /// them does not receive it.
     async fn notify_all(
         &self,
         notification: &Notification,
         assignees: Option<&[String]>,
+        calendars: &[String],
     ) -> (usize, usize);
 
     /// How many recipients a send would reach right now.
@@ -67,8 +70,9 @@ impl NotificationSink for PushService {
         &self,
         notification: &Notification,
         assignees: Option<&[String]>,
+        calendars: &[String],
     ) -> (usize, usize) {
-        PushService::notify(self, notification, assignees).await
+        PushService::notify(self, notification, assignees, calendars).await
     }
 
     fn audience(&self) -> usize {
@@ -86,6 +90,8 @@ pub struct PushScheduler {
     late_window: chrono::Duration,
     request_timeout: Duration,
     events: Option<Arc<dyn EventStore>>,
+    /// Whether events are served in the task collection rather than their own.
+    events_in_tasks: bool,
     passes: AtomicU64,
 }
 
@@ -111,6 +117,7 @@ impl PushScheduler {
             late_window,
             request_timeout,
             events: None,
+            events_in_tasks: false,
             passes: AtomicU64::new(0),
         }
     }
@@ -120,6 +127,13 @@ impl PushScheduler {
     /// no push either.
     pub fn with_events(mut self, events: Arc<dyn EventStore>) -> Self {
         self.events = Some(events);
+        self
+    }
+
+    /// Events are served in the task collection (`caldav.events_in_tasks`),
+    /// so muting that collection mutes them too.
+    pub fn with_events_in_tasks(mut self, events_in_tasks: bool) -> Self {
+        self.events_in_tasks = events_in_tasks;
         self
     }
 
@@ -333,8 +347,11 @@ impl PushScheduler {
                     "reminder notification built"
                 );
                 let assignees = (!is_event).then_some(task.assignees.as_slice());
-                let (delivered, subscriptions) =
-                    self.sink.notify_all(&notification, assignees).await;
+                let calendars = calendars_of(task, *is_event, self.events_in_tasks);
+                let (delivered, subscriptions) = self
+                    .sink
+                    .notify_all(&notification, assignees, &calendars)
+                    .await;
                 report.delivered += delivered;
                 report.subscriptions += subscriptions;
                 let log_delivery = |level_ok: bool| {
@@ -409,6 +426,23 @@ fn event_as_task(event: &Event) -> Task {
     }
 }
 
+/// The names of the collections a reminder's entry is served in, as the last
+/// segment of their paths. A task is in the flat `tasks` or, when tasks are
+/// grouped by assignee, in its first assignee's calendar; a client lists one
+/// of the two, so both are named.
+fn calendars_of(task: &Task, is_event: bool, events_in_tasks: bool) -> Vec<String> {
+    if is_event {
+        let name = if events_in_tasks { "tasks" } else { "events" };
+        return vec![name.to_string()];
+    }
+    let key = task
+        .assignees
+        .first()
+        .map(|member_id| crate::feed::collection_key(member_id))
+        .unwrap_or_else(|| crate::feed::UNASSIGNED.to_string());
+    vec!["tasks".to_string(), format!("tasks-{key}")]
+}
+
 fn notification_for(
     task: &Task,
     moment: ReminderMoment,
@@ -477,7 +511,7 @@ mod tests {
     use chrono::{TimeZone, Utc};
     use chrono_tz::Europe::Saratov;
 
-    use super::{NotificationSink, PushScheduler, describe};
+    use super::{NotificationSink, PushScheduler, calendars_of, describe};
     use crate::locale::Language;
     use crate::{
         config::{CalendarConfig, RemindersConfig},
@@ -525,6 +559,7 @@ mod tests {
         notifications: Mutex<Vec<Notification>>,
         /// Whom each notification was addressed to, in the same order.
         recipients: Mutex<Vec<Option<Vec<String>>>>,
+        calendars: Mutex<Vec<Vec<String>>>,
         audience: AtomicUsize,
     }
 
@@ -535,6 +570,7 @@ mod tests {
             Self {
                 notifications: Mutex::new(Vec::new()),
                 recipients: Mutex::new(Vec::new()),
+                calendars: Mutex::new(Vec::new()),
                 audience: AtomicUsize::new(1),
             }
         }
@@ -556,7 +592,9 @@ mod tests {
             &self,
             notification: &Notification,
             assignees: Option<&[String]>,
+            calendars: &[String],
         ) -> (usize, usize) {
+            self.calendars.lock().unwrap().push(calendars.to_vec());
             self.notifications
                 .lock()
                 .unwrap()
@@ -651,6 +689,11 @@ mod tests {
         assert_eq!(sent.len(), 1);
         // A task reaches its assignees, here nobody named.
         assert_eq!(*sink.recipients.lock().unwrap(), vec![Some(Vec::new())]);
+        // From the flat calendar or the unassigned one, whichever is listed.
+        assert_eq!(
+            *sink.calendars.lock().unwrap(),
+            vec![vec!["tasks".to_string(), "tasks-unassigned".to_string()]]
+        );
         assert_eq!(sent[0].title, "Купить хлеб");
         assert_eq!(sent[0].body, "Дедлайн сегодня");
         assert_eq!(
@@ -791,6 +834,18 @@ mod tests {
         assert_eq!(sent[0].title, "Семинар (перенесён)");
     }
 
+    #[test]
+    fn a_task_is_reminded_from_its_first_assignees_calendar() {
+        let mut task = task("obj", "Купить хлеб");
+        task.assignees = vec!["alice".into(), "bob".into()];
+        let alice = format!("tasks-{}", crate::feed::collection_key("alice"));
+        assert_eq!(
+            calendars_of(&task, false, false),
+            ["tasks".to_string(), alice]
+        );
+        assert_eq!(calendars_of(&task, true, true), ["tasks"]);
+    }
+
     #[tokio::test]
     async fn an_event_start_is_reminded_only_with_its_own_leads() {
         let now = Utc.with_ymd_and_hms(2026, 8, 30, 5, 45, 10).unwrap();
@@ -804,6 +859,10 @@ mod tests {
         assert!(sent[0].body.contains("10:00"), "{}", sent[0].body);
         // Everyone subscribed, not the assignees an event does not have.
         assert_eq!(*sink.recipients.lock().unwrap(), vec![None]);
+        assert_eq!(
+            *sink.calendars.lock().unwrap(),
+            vec![vec!["events".to_string()]]
+        );
 
         let (scheduler, sink, _, _directory) = build_scheduler(vec![SourceStep::Tasks(Vec::new())]);
         let scheduler = scheduler.with_events(Arc::new(OneEvent(event("ev", &[]))));

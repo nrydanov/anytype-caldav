@@ -590,7 +590,7 @@ async fn push_outside_the_secret_prefix_needs_the_caldav_password(feed_path: &st
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/vapid-test-only.pem"
         )),
-        state,
+        state.clone(),
         Some("https://calendar.example/".into()),
     )
     .unwrap();
@@ -658,6 +658,28 @@ async fn push_outside_the_secret_prefix_needs_the_caldav_password(feed_path: &st
     let accepted = router.clone().oneshot(request(Some(auth()))).await.unwrap();
     assert_eq!(accepted.status(), StatusCode::NO_CONTENT);
     assert_eq!(push.subscription_count(), 1);
+
+    // A calendar named by its whole URL is muted by its last segment.
+    let muting = Request::builder()
+        .method("POST")
+        .uri("/push/subscribe")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, auth())
+        .body(Body::from(
+            r#"{"endpoint":"https://web.push.apple.com/abc","keys":{"p256dh":"k","auth":"a"},
+                "muted":["https://calendar.example/dav/calendars/events/"]}"#,
+        ))
+        .unwrap();
+    let muted = router.clone().oneshot(muting).await.unwrap();
+    assert_eq!(muted.status(), StatusCode::NO_CONTENT);
+    let reaching = |calendar: &str| {
+        state
+            .subscriptions_reaching(None, &[calendar.to_string()])
+            .unwrap()
+            .len()
+    };
+    assert_eq!(reaching("events"), 0);
+    assert_eq!(reaching("tasks"), 1);
 
     let key = router
         .clone()
