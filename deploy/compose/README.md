@@ -67,10 +67,10 @@ source (`docker compose up --build`) takes far more memory than running it.
 
 Every step can run again without harm: after changing `.env`, run
 `docker compose up -d` again. The bot is created only once and kept in a
-volume, a link joined once is not joined again (a new link is), a fresh API
-key is issued on every
-start, and the VAPID key is made only when there is none. `init --apply`
-runs only with `ANYTYPE_CALDAV_INIT_APPLY=true`, as described above.
+volume, a link joined once is not joined again (a new link is), the API
+key is issued once and kept (a new bot account gets a new one), and the
+VAPID key is made only when there is none. `init --apply` runs only with
+`ANYTYPE_CALDAV_INIT_APPLY=true`, as described above.
 
 The kit serves tasks and events, makes the occurrences of recurring series and
 reads the reminder and tag properties `init` creates; `.env` can turn events

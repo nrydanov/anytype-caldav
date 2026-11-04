@@ -11,8 +11,8 @@
 #   go through is tried again every minute; a link joined once is not used
 #   again, since an endless round of joins would be the only harm, and a new
 #   link joins anew;
-# - a new API key is issued on every start and handed to the server through
-#   the shared volume; older keys keep working;
+# - an API key is issued once and handed to the server through the shared
+#   volume; a later start keeps it, and a new account gets a new one;
 # - the session token is handed over too, with a relay to Anytype's gRPC port,
 #   which listens on localhost only: the server sets the header of a type,
 #   which the API cannot, over gRPC.
@@ -64,6 +64,8 @@ done
 # The CLI keeps the account key in its config once an account exists; the
 # config is JSON it writes itself, unlike the text of `auth status`.
 if ! grep -q '"accountKey": *"[^"]' /root/.anytype/config.json 2>/dev/null; then
+    # Whatever key an earlier account left behind belongs to that account.
+    rm -f /shared/api-key
     if [ -n "${ANYTYPE_ACCOUNT_KEY:-}" ]; then
         # shellcheck disable=SC2086
         cli auth login --account-key "$ANYTYPE_ACCOUNT_KEY" --listen-address "$api" $network || exit 1
@@ -142,14 +144,21 @@ else
     ) &
 fi
 
-key=$(cli auth apikey create anytype-caldav 2>&1 |
-    sed 's/\x1b\[[0-9;]*m//g' |
-    sed -n 's/.*Key: *\([^[:space:]]*\).*/\1/p' | tail -n 1)
-if [ -n "$key" ]; then
-    printf '%s\n' "$key" > /shared/api-key.new && mv /shared/api-key.new /shared/api-key
-    echo "API key for the server written to the shared volume"
+# Issued once and kept: the same key serves every start of this account. For
+# a new one, remove it (docker compose exec anytype rm /shared/api-key) and
+# start the kit again.
+if [ -s /shared/api-key ]; then
+    echo "API key for the server kept from an earlier start"
 else
-    echo "could not create an API key; the server keeps waiting for one" >&2
+    key=$(cli auth apikey create anytype-caldav 2>&1 |
+        sed 's/\x1b\[[0-9;]*m//g' |
+        sed -n 's/.*Key: *\([^[:space:]]*\).*/\1/p' | tail -n 1)
+    if [ -n "$key" ]; then
+        printf '%s\n' "$key" > /shared/api-key.new && mv /shared/api-key.new /shared/api-key
+        echo "API key for the server written to the shared volume"
+    else
+        echo "could not create an API key; the server keeps waiting for one" >&2
+    fi
 fi
 
 wait "$serve"
