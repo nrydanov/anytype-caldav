@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.2.7] - 2026-11-04
+
+### Bug fixes
+
+- *(compose)* Issue the API key once instead of on every start
+
 ## [0.2.6] - 2026-10-27
 
 ### Features
