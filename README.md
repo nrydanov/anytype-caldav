@@ -235,3 +235,7 @@ real installation is gated by the environment (`tests/live_feed.rs`).
 ## License
 
 [GLWT (Good Luck With That) Public License](LICENSE).
+
+For a CalDAV-only facade, set `[push]` → `enabled = false`, or build without
+its default `builtin-push` Cargo feature. See [using the gateway as a library
+or separate process](crates/caldav-gateway/README.md) for external delivery.

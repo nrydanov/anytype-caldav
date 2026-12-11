@@ -1,0 +1,239 @@
+//! One personal gateway, one database, two independent background tasks.
+mod dav;
+mod db;
+mod schedule;
+#[cfg(test)]
+mod tests;
+mod web;
+use anyhow::{Context, Result, ensure};
+pub use calendar_web_push::BrowserSubscription;
+use calendar_web_push::{Notification, PushError, PushTransport, ensure_vapid_key};
+use chrono::Utc;
+pub use dav::discover;
+use db::Db;
+pub use reqwest::Url;
+use serde::Deserialize;
+
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
+};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatewayConfig {
+    pub collection: String,
+    pub upstream_user: String,
+    pub owner: String,
+    pub public_origin: String,
+    pub timezone: String,
+    pub state: PathBuf,
+    pub vapid_key: PathBuf,
+    #[serde(default)]
+    pub enable_push: bool,
+}
+/// Personal reminder engine. Opening it does not spawn tasks or bind a port.
+pub struct Gateway {
+    // Held until the last reference to the engine is dropped.
+    _state_lock: std::fs::File,
+    owner: String,
+    sync_guard: tokio::sync::Mutex<()>,
+    dispatch_guard: tokio::sync::Mutex<()>,
+    dav: dav::Dav,
+    db: Mutex<Db>,
+    origin: Url,
+    tz: chrono_tz::Tz,
+    transport: Option<PushTransport>,
+    ready: std::sync::atomic::AtomicBool,
+}
+impl Gateway {
+    fn db(&self) -> Result<MutexGuard<'_, Db>> {
+        self.db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("database lock poisoned"))
+    }
+    /// Apply one complete upstream pass. Returns the number of alarms in changed resources.
+    pub async fn sync_once(&self) -> Result<usize> {
+        let _pass = self.sync_guard.lock().await;
+        let now = Utc::now();
+        let checkpoint = self.db()?.checkpoint()?;
+        let resources = self.dav.read(self.tz, now, &checkpoint).await?;
+        let count = resources.updates.iter().map(|r| r.alarms.len()).sum();
+        self.db()?.apply(&resources, now.timestamp())?;
+        self.ready.store(true, std::sync::atomic::Ordering::Release);
+        Ok(count)
+    }
+    /// Dispatch a bounded batch of due deliveries; no CalDAV access. No-op when push is off.
+    pub async fn send_due(&self) -> Result<()> {
+        let Some(push) = &self.transport else {
+            return Ok(());
+        };
+        self.dispatch(
+            |sub, n| async move { push.push(&sub, &n).await },
+            || Utc::now().timestamp(),
+        )
+        .await
+    }
+    async fn dispatch<F: Future<Output = Result<(), PushError>>>(
+        &self,
+        mut send: impl FnMut(calendar_web_push::BrowserSubscription, Notification) -> F,
+        now: impl Fn() -> i64,
+    ) -> Result<()> {
+        let _pass = self.dispatch_guard.lock().await;
+        for _ in 0..32 {
+            let Some(j) = self.db()?.next(now(), 3600)? else {
+                break;
+            };
+            let start = chrono::DateTime::from_timestamp(j.alarm.start, 0)
+                .context("invalid start")?
+                .with_timezone(&self.tz);
+            let n = Notification {
+                title: j.alarm.title.clone(),
+                body: format!("{}", start.format("%Y-%m-%d %H:%M %Z")),
+                url: None,
+                tag: Some(format!("alarm-{}", j.id)),
+                day: Some(start.date_naive()),
+            };
+            let now = now();
+            match tokio::time::timeout(Duration::from_secs(15), send(j.sub.clone(), n)).await {
+                Ok(Ok(())) => self.db()?.record(&j, true, 0)?,
+                Ok(Err(PushError::Rejected(_))) => self.db()?.forget(&j.sub.endpoint)?,
+                _ => {
+                    self.db()?.record(&j, false, now + 60)?;
+                    eprintln!("push temporarily unsuccessful; retry scheduled");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl GatewayConfig {
+    fn source(&self, password: String) -> Result<(dav::Dav, chrono_tz::Tz)> {
+        let url: Url = self.collection.parse()?;
+        ensure!(url.scheme() == "https", "use an HTTPS collection URL");
+        ensure!(!password.is_empty(), "missing upstream password");
+        Ok((
+            dav::Dav::new(url, self.upstream_user.clone(), password)?,
+            self.timezone
+                .parse()
+                .map_err(|_| anyhow::anyhow!("invalid time zone"))?,
+        ))
+    }
+    /// Read-only preflight: returns resource and alarm counts without opening local state.
+    pub async fn check(&self, password: String) -> Result<(usize, usize)> {
+        let (dav, tz) = self.source(password)?;
+        let s = dav.read(tz, Utc::now(), &db::Checkpoint::default()).await?;
+        Ok((
+            s.updates.len(),
+            s.updates.iter().map(|r| r.alarms.len()).sum(),
+        ))
+    }
+}
+impl Gateway {
+    /// Open a single-owner engine. The password is supplied by the caller, never read from the environment.
+    pub fn open(c: &GatewayConfig, upstream_password: String) -> Result<Self> {
+        let (dav, tz) = c.source(upstream_password)?;
+        let origin: Url = c.public_origin.parse()?;
+        ensure!(
+            origin.scheme() == "https"
+                && origin.path() == "/"
+                && origin.query().is_none()
+                && origin.fragment().is_none()
+                && origin.username().is_empty()
+                && origin.password().is_none(),
+            "use a public HTTPS origin"
+        );
+        ensure!(
+            !c.owner.is_empty() && !c.owner.contains(':'),
+            "invalid gateway owner"
+        );
+        let scope = serde_json::to_string(&(
+            &c.owner,
+            &c.upstream_user,
+            dav.collection.as_str(),
+            origin.as_str(),
+        ))?;
+        // The two loops must have exactly one writer/dispatcher for this database.
+        let mut lock_path = c.state.as_os_str().to_owned();
+        lock_path.push(".lock");
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_path)?;
+        lock.try_lock()
+            .context("another gateway already owns this database")?;
+        let db = Db::open(&c.state, &scope)?;
+        let transport = if c.enable_push {
+            ensure!(
+                c.vapid_key.exists() || db.devices()?.is_empty(),
+                "subscriptions already exist: restore the matching VAPID key"
+            );
+            ensure_vapid_key(&c.vapid_key)?;
+            let transport = PushTransport::load(&c.vapid_key, Some(origin.to_string()))?;
+            db.bind_key(transport.public_key())?;
+            Some(transport)
+        } else {
+            None
+        };
+        Ok(Self {
+            dav,
+            db: Mutex::new(db),
+            owner: c.owner.clone(),
+            _state_lock: lock,
+            sync_guard: Default::default(),
+            dispatch_guard: Default::default(),
+            origin,
+            tz,
+            transport,
+            ready: false.into(),
+        })
+    }
+    /// Public key for subscribing in this installation; only advertised after the first successful sync.
+    pub fn public_key(&self) -> Option<&str> {
+        if !self.ready.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        self.transport.as_ref().map(PushTransport::public_key)
+    }
+    /// Caller must authenticate the configured owner before passing a device here.
+    pub fn register_device(&self, sub: &BrowserSubscription, muted: bool) -> Result<()> {
+        ensure!(self.public_key().is_some(), "push not ready");
+        ensure!(web::valid_device(sub), "invalid push subscription");
+        self.db()?.register(sub, muted)
+    }
+    /// Optional HTTP adapter for Calino. Does not start a listener.
+    pub fn router(self: &Arc<Self>, password: &str) -> Result<axum::Router> {
+        ensure!(!password.is_empty(), "empty gateway password");
+        Ok(web::router(self.clone(), password))
+    }
+    /// Optional polling driver. Drop the future to stop both loops, or call the individual methods instead.
+    pub async fn run(&self, poll: Duration) -> Result<()> {
+        ensure!(
+            (Duration::from_secs(10)..=Duration::from_secs(3600)).contains(&poll),
+            "invalid poll interval"
+        );
+        let sync = async {
+            loop {
+                match self.sync_once().await {
+                    Ok(n) => eprintln!("calendar synchronized: {n} reminders in updated resources"),
+                    Err(_) => eprintln!("calendar sync failed; previous snapshot retained"),
+                };
+                tokio::time::sleep(poll).await;
+            }
+        };
+        let send = async {
+            loop {
+                if self.send_due().await.is_err() {
+                    eprintln!("could not process due deliveries")
+                };
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        };
+        tokio::join!(sync, send);
+        Ok(())
+    }
+}

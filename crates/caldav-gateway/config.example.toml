@@ -1,0 +1,14 @@
+# Personal pilot. Copy outside the checkout; provide passwords via the environment.
+collection = "https://caldav.example.org/calendars/alice/work/"
+upstream_user = "alice@example.org"
+owner = "alice"
+public_origin = "https://work-calendar.example.org/"
+timezone = "Europe/Saratov"
+listen = "127.0.0.1:18089"
+poll_seconds = 60
+state = "/var/lib/caldav-gateway/state.sqlite3"
+# Multiple trusted instances: point each at the same pre-provisioned read-only PEM,
+# but give each its own state database and listen port.
+vapid_key = "/var/lib/caldav-gateway/vapid.pem"
+# Leave false for the read-only scheduling trial. DAV editing is independent.
+enable_push = false

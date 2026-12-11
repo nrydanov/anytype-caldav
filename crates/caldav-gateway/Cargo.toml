@@ -1,0 +1,28 @@
+[package]
+name = "caldav-gateway"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../LICENSE"
+
+[dependencies]
+anyhow = "1"
+axum = "0.8.9"
+base64 = "0.23.1"
+calendar-web-push = { path = "../calendar-web-push" }
+chrono = "0.4.45"
+chrono-tz = "0.10.4"
+ical = { version = "0.11", default-features = false, features = ["ical"] }
+iso8601 = "0.6"
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+roxmltree = "0.21"
+rrule = "0.14"
+rusqlite = { version = "0.40.2", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+subtle = "2.6"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net"] }
+toml = "1"
+
+[dev-dependencies]
+tempfile = "3"

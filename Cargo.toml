@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/calendar-web-push"]
+members = ["crates/calendar-web-push", "crates/caldav-gateway"]
 resolver = "3"
 
 [package]
