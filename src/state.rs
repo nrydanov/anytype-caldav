@@ -9,6 +9,7 @@ use std::{
 use chrono::{DateTime, NaiveDate, Utc};
 use rusqlite::{Connection, params};
 
+#[cfg(feature = "builtin-push")]
 use crate::push::{BrowserSubscription, SubscriptionKeys};
 
 const SCHEMA_VERSION: i64 = 1;
@@ -221,7 +222,10 @@ impl StateStore {
             connection: Mutex::new(connection),
         })
     }
+}
 
+#[cfg(feature = "builtin-push")]
+impl StateStore {
     pub fn upsert_subscription(
         &self,
         subscription: &BrowserSubscription,
@@ -340,7 +344,9 @@ impl StateStore {
                 .query_row("SELECT COUNT(*) FROM subscriptions", [], |row| row.get(0))?;
         Ok(count as usize)
     }
+}
 
+impl StateStore {
     /// Atomically reserves one object/trigger pair. `false` means it was
     /// already handled by this or an earlier process.
     pub fn claim_reminder(
@@ -528,8 +534,10 @@ mod tests {
     use super::{ReminderOutcome, StateStore};
     use chrono::{TimeZone, Utc};
 
+    #[cfg(feature = "builtin-push")]
     use crate::push::{BrowserSubscription, SubscriptionKeys};
 
+    #[cfg(feature = "builtin-push")]
     fn subscription(p256dh: &str, auth: &str) -> BrowserSubscription {
         BrowserSubscription {
             endpoint: "https://push.example/subscription".into(),
@@ -596,6 +604,7 @@ mod tests {
         assert_eq!(claim.body.as_deref(), Some("body"));
     }
 
+    #[cfg(feature = "builtin-push")]
     #[test]
     fn a_persons_subscription_is_reached_only_by_their_own_tasks() {
         let dir = tempfile::tempdir().unwrap();
@@ -631,6 +640,7 @@ mod tests {
         assert_eq!(store.subscriptions().unwrap().len(), 3);
     }
 
+    #[cfg(feature = "builtin-push")]
     #[test]
     fn a_subscription_is_not_reached_from_a_calendar_it_muted() {
         let dir = tempfile::tempdir().unwrap();
@@ -672,6 +682,7 @@ mod tests {
     }
 
     /// A file written before subscriptions knew who made them.
+    #[cfg(feature = "builtin-push")]
     #[test]
     fn an_older_file_gains_the_person_column() {
         let dir = tempfile::tempdir().unwrap();
@@ -694,6 +705,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "builtin-push")]
     #[test]
     fn subscriptions_survive_reopen_and_upsert_by_endpoint() {
         let dir = tempfile::tempdir().unwrap();
@@ -714,6 +726,7 @@ mod tests {
         assert_eq!(stored[0].keys.auth, "b");
     }
 
+    #[cfg(feature = "builtin-push")]
     #[test]
     fn removing_a_subscription_is_durable() {
         let dir = tempfile::tempdir().unwrap();

@@ -238,6 +238,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.23.1",
+ "calendar-web-push",
  "chrono",
  "chrono-tz",
  "clap",
@@ -251,7 +252,6 @@ dependencies = [
  "humantime-serde",
  "ical",
  "icalendar",
- "openssl",
  "prost-types",
  "reqwest",
  "rrule",
@@ -267,7 +267,6 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
- "web-push",
 ]
 
 [[package]]
@@ -620,6 +619,19 @@ name = "bytes"
 version = "1.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
+
+[[package]]
+name = "calendar-web-push"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "chrono",
+ "openssl",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+ "web-push",
+]
 
 [[package]]
 name = "cbc"

@@ -84,6 +84,7 @@ fn router() -> Router {
         AppState {
             feed,
             allowed_origins: Arc::new(Vec::new()),
+            #[cfg(feature = "builtin-push")]
             push: None,
             caldav: Some(Arc::new(Credentials::new("me", "pw"))),
             writer: None,
@@ -420,6 +421,7 @@ mod settings {
             AppState {
                 feed,
                 allowed_origins: Arc::new(Vec::new()),
+                #[cfg(feature = "builtin-push")]
                 push: None,
                 caldav: Some(Arc::new(Credentials::new("me", "pw"))),
                 writer: None,
@@ -580,6 +582,7 @@ mod settings {
 /// Push outside the feed's secret prefix needs the CalDAV password, and with
 /// no secret prefix at all (the default feed path) there are no open push
 /// routes to clash with it or to subscribe through without a password.
+#[cfg(feature = "builtin-push")]
 async fn push_outside_the_secret_prefix_needs_the_caldav_password(feed_path: &str) {
     use anytype_caldav::{push::PushService, state::StateStore};
 
@@ -694,11 +697,13 @@ async fn push_outside_the_secret_prefix_needs_the_caldav_password(feed_path: &st
     assert_eq!(key.status(), StatusCode::OK);
 }
 
+#[cfg(feature = "builtin-push")]
 #[tokio::test]
 async fn push_needs_the_caldav_password_beside_a_secret_feed_path() {
     push_outside_the_secret_prefix_needs_the_caldav_password("/f/secret/todos.ics").await;
 }
 
+#[cfg(feature = "builtin-push")]
 #[tokio::test]
 async fn push_needs_the_caldav_password_beside_the_default_feed_path() {
     push_outside_the_secret_prefix_needs_the_caldav_password("/todos.ics").await;
@@ -870,6 +875,7 @@ mod writes {
             AppState {
                 feed,
                 allowed_origins: Arc::new(Vec::new()),
+                #[cfg(feature = "builtin-push")]
                 push: None,
                 caldav: Some(Arc::new(Credentials::new("me", "pw").with_accounts(SECRET))),
                 writer: Some(store.clone()),
@@ -1307,6 +1313,7 @@ mod writes {
                 AppState {
                     feed,
                     allowed_origins: Arc::new(Vec::new()),
+                    #[cfg(feature = "builtin-push")]
                     push: None,
                     caldav: Some(Arc::new(Credentials::new("me", "pw"))),
                     writer: Some(tasks),
@@ -2403,6 +2410,7 @@ mod grouped {
             AppState {
                 feed,
                 allowed_origins: Arc::new(Vec::new()),
+                #[cfg(feature = "builtin-push")]
                 push: None,
                 caldav: Some(Arc::new(Credentials::new("me", "pw"))),
                 writer: None,
@@ -2538,4 +2546,25 @@ mod grouped {
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
+}
+
+#[tokio::test]
+async fn dav_without_a_builtin_sender_exposes_neither_set_of_push_routes() {
+    let r = router();
+    for prefix in ["", "/f/secret"] {
+        for (method, route) in [("GET", "key"), ("POST", "subscribe"), ("POST", "test")] {
+            assert_eq!(
+                send(&r, method, &format!("{prefix}/push/{route}"), None, "")
+                    .await
+                    .0,
+                StatusCode::NOT_FOUND
+            );
+        }
+    }
+    assert_eq!(
+        send(&r, "PROPFIND", "/dav/", Some("0"), PRINCIPAL_QUERY)
+            .await
+            .0,
+        StatusCode::MULTI_STATUS
+    );
 }

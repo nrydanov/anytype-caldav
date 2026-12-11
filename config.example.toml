@@ -84,6 +84,9 @@ all_day_time = "09:00"
 
 # Optional server-side Web Push delivery. On iOS the site must first be added
 # to the Home Screen and subscribed from there.
+# Built-in sender (default Cargo feature: builtin-push). When a gateway
+# owns delivery, leave push.enabled false; keep reminders.enabled true for VALARM.
+# The state file may still be needed by settings and series.
 # [push]
 # enabled = true
 # Keep this key stable: replacing it invalidates existing subscriptions.

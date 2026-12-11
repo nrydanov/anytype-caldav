@@ -15,9 +15,10 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets --locked
-      - run: cargo test --locked
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked
+      - run: cargo test --workspace --locked
+      - run: cargo test --locked -p anytype-caldav --no-default-features
 
   # Two images, the server and the kit's anytype-bot. Each platform is built
   # on a runner of its own architecture: under QEMU emulation the arm64 build

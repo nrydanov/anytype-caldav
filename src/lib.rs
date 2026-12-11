@@ -10,9 +10,11 @@ pub mod http;
 pub mod install;
 pub mod locale;
 pub mod model;
+#[cfg(feature = "builtin-push")]
 pub mod push;
 pub mod reminder;
 pub mod render;
+#[cfg(feature = "builtin-push")]
 pub mod scheduler;
 pub mod series;
 pub mod source;
