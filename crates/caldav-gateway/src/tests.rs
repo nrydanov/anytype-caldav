@@ -96,7 +96,7 @@ async fn serve(router: Router) -> (Url, tokio::task::JoinHandle<()>) {
 }
 fn app(dir: &std::path::Path, url: Url) -> Gateway {
     Gateway {
-        dav: dav::Dav::new(url, "user".into(), "upstream".into()).unwrap(),
+        dav: dav::Dav::new(url, "user".into(), "upstream".into(), None).unwrap(),
         origin: "https://local.example".parse().unwrap(),
         db: Mutex::new(Db::open(&dir.join("test.db"), "one owner").unwrap()),
         owner: "owner".into(),
@@ -373,4 +373,59 @@ async fn push_registration_requires_auth_ready_and_honors_mute() {
         a.db().unwrap().next(10, 60).unwrap().unwrap().sub.endpoint,
         endpoint
     );
+}
+
+#[test]
+fn mixed_anytype_uses_only_open_task_absolute_alarms() {
+    let task = "BEGIN:VTODO\r\nUID:t1\r\nSUMMARY:Task\r\nDUE:20261201T120000Z\r\nSTATUS:NEEDS-ACTION\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER;VALUE=DATE-TIME:20261201T115500Z\r\nEND:VALARM\r\nEND:VTODO\r\n";
+    let start = date("2026-12-01T00:00:00Z");
+    let read = |ics: &str, mixed| {
+        schedule::alarms_for_collection(
+            &calendar(ics),
+            chrono_tz::UTC,
+            start,
+            start + Delta::days(1),
+            mixed,
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        read(task, true)[0].at,
+        date("2026-12-01T11:55:00Z").timestamp()
+    );
+    assert!(read(task, false).is_empty());
+    assert!(read(&task.replace("NEEDS-ACTION", "COMPLETED"), true).is_empty());
+}
+
+#[tokio::test]
+async fn upstream_auth_passes_client_secret_and_protects_local_apis() {
+    let (source,_s)=serve(Router::new().fallback(|req:Request| async move {
+        assert_ne!(req.headers()["authorization"],"Basic dXNlcjp1cHN0cmVhbQ==","must not use poller auth");
+        use base64::Engine;let expected=format!("Basic {}",base64::engine::general_purpose::STANDARD.encode("user:interactive"));
+        if req.headers()["authorization"]!=expected{return StatusCode::UNAUTHORIZED.into_response()}
+        match req.uri().path(){"/work/e.ics"=>(StatusCode::OK,"event").into_response(),"/"=>(StatusCode::MULTI_STATUS,status("<d:response><d:propstat><d:prop><d:current-user-principal><d:href>/principals/user</d:href></d:current-user-principal></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>".into())).into_response(),_=>StatusCode::NOT_FOUND.into_response()}
+    })).await;
+    let d = tempfile::tempdir().unwrap();
+    let g = Arc::new(app(d.path(), source.join("work/").unwrap()));
+    let (site, _g) = serve(g.upstream_auth_router()).await;
+    let client = reqwest::Client::new();
+    for path in ["dav/calendars/work/e.ics", "status"] {
+        for (user, pw, want) in [
+            ("user", "interactive", 200),
+            ("user", "wrong", 401),
+            ("another", "interactive", 401),
+        ] {
+            assert_eq!(
+                client
+                    .get(site.join(path).unwrap())
+                    .basic_auth(user, Some(pw))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status()
+                    .as_u16(),
+                want
+            )
+        }
+    }
 }

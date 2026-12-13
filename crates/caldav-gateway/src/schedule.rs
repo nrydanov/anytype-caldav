@@ -69,7 +69,17 @@ fn cancelled(e: &IcalEvent) -> bool {
         .is_some_and(|s| s.eq_ignore_ascii_case("CANCELLED"))
 }
 
+#[cfg(test)]
 pub fn alarms(ics: &str, tz: Tz, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Vec<Alarm>> {
+    alarms_for_collection(ics, tz, from, to, false)
+}
+pub fn alarms_for_collection(
+    ics: &str,
+    tz: Tz,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+    anytype_tasks: bool,
+) -> Result<Vec<Alarm>> {
     let mut parser = ical::IcalParser::new(ics.as_bytes());
     let cal = parser.next().context("empty ICS")??;
     ensure!(parser.next().is_none(), "multiple VCALENDAR resources");
@@ -196,6 +206,53 @@ pub fn alarms(ics: &str, tz: Tz, from: DateTime<Utc>, to: DateTime<Utc>) -> Resu
                 if from <= at && at <= to {
                     out.push(mk(rid.unwrap_or(st.timestamp()), at, st.timestamp()))
                 }
+            }
+        }
+    }
+    if anytype_tasks {
+        for todo in &cal.todos {
+            let props = &todo.properties;
+            if todo.alarms.is_empty()
+                || prop(props, "COMPLETED").is_some()
+                || prop(props, "STATUS")
+                    .and_then(|p| p.value.as_deref())
+                    .is_some_and(|v| {
+                        v.eq_ignore_ascii_case("COMPLETED") || v.eq_ignore_ascii_case("CANCELLED")
+                    })
+            {
+                continue;
+            }
+            let uid = value(prop(props, "UID").context("missing task UID")?)?;
+            for alarm in &todo.alarms {
+                if !prop(&alarm.properties, "ACTION")
+                    .and_then(|p| p.value.as_deref())
+                    .is_some_and(|v| v.eq_ignore_ascii_case("DISPLAY"))
+                {
+                    continue;
+                }
+                let trigger = prop(&alarm.properties, "TRIGGER").context("missing task trigger")?;
+                ensure!(
+                    param(trigger, "VALUE").is_some_and(|v| v.eq_ignore_ascii_case("DATE-TIME")),
+                    "expected an absolute Anytype task alarm"
+                );
+                let fire = date(trigger, value(trigger)?, tz)?.with_timezone(&Utc);
+                if fire < from || fire > to {
+                    continue;
+                }
+                let anchor = prop(props, "DUE")
+                    .or_else(|| prop(props, "DTSTART"))
+                    .map(|p| date(p, value(p)?, tz))
+                    .transpose()?
+                    .map_or(fire.timestamp(), |v| v.timestamp());
+                out.push(Alarm {
+                    uid: uid.into(),
+                    occurrence: anchor,
+                    at: fire.timestamp(),
+                    start: anchor,
+                    title: prop(props, "SUMMARY")
+                        .and_then(|p| p.value.clone())
+                        .unwrap_or_else(|| "Task".into()),
+                });
             }
         }
     }

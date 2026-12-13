@@ -8,6 +8,8 @@ use std::{sync::Arc, time::Duration};
 struct FileConfig {
     listen: std::net::SocketAddr,
     poll_seconds: u64,
+    #[serde(default)]
+    use_upstream_auth: bool,
     #[serde(flatten)]
     gateway: GatewayConfig,
 }
@@ -58,7 +60,11 @@ async fn main() -> Result<()> {
         "listen on loopback; poll interval must be 10..3600 seconds"
     );
     let gateway = Arc::new(Gateway::open(&c.gateway, upstream_password)?);
-    let router = gateway.router(&secret("CALDAV_GATEWAY_PASSWORD")?)?;
+    let router = if c.use_upstream_auth {
+        gateway.upstream_auth_router()
+    } else {
+        gateway.router(&secret("CALDAV_GATEWAY_PASSWORD")?)?
+    };
     let listener = tokio::net::TcpListener::bind(c.listen).await?;
     tokio::select! {result=gateway.run(Duration::from_secs(c.poll_seconds))=>result,result=axum::serve(listener,router).into_future()=>Ok(result?)}
 }

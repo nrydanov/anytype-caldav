@@ -14,12 +14,18 @@ pub const LOCAL: &str = "/dav/calendars/work/";
 const QUERY: &str = r#"<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:getetag/><c:calendar-data/></d:prop><c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT"/></c:comp-filter></c:filter></c:calendar-query>"#;
 pub struct Dav {
     pub collection: Url,
+    pub anytype_tasks: bool,
     client: Client,
     user: String,
     pass: String,
 }
 impl Dav {
-    pub fn new(collection: Url, user: String, pass: String) -> Result<Self> {
+    pub fn new(
+        collection: Url,
+        user: String,
+        pass: String,
+        upstream_ip: Option<std::net::IpAddr>,
+    ) -> Result<Self> {
         ensure!(
             collection.username().is_empty()
                 && collection.password().is_none()
@@ -28,22 +34,75 @@ impl Dav {
                 && collection.path().ends_with('/'),
             "expect a collection URL ending in /"
         );
+        let mut client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(25));
+        if let Some(ip) = upstream_ip {
+            let host = collection
+                .host_str()
+                .context("collection has no hostname")?;
+            let port = collection
+                .port_or_known_default()
+                .context("collection has no port")?;
+            client = client.no_proxy().resolve(host, (ip, port).into());
+        }
         Ok(Self {
             collection,
+            anytype_tasks: false,
             user,
             pass,
-            client: Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(25))
-                .build()?,
+            client: client.build()?,
         })
     }
     pub fn request(&self, method: reqwest::Method, url: Url) -> Result<reqwest::RequestBuilder> {
+        self.request_as(method, url, None)
+    }
+    pub fn request_as(
+        &self,
+        method: reqwest::Method,
+        url: Url,
+        auth: Option<&reqwest::header::HeaderValue>,
+    ) -> Result<reqwest::RequestBuilder> {
         self.suffix(&url)?;
-        Ok(self
-            .client
-            .request(method, url)
-            .basic_auth(&self.user, Some(&self.pass)))
+        let request = self.client.request(method, url);
+        Ok(match auth {
+            Some(h) => request.header(reqwest::header::AUTHORIZATION, h.clone()),
+            None => request.basic_auth(&self.user, Some(&self.pass)),
+        })
+    }
+    pub fn account(&self) -> &str {
+        &self.user
+    }
+    /// Synthetic DAV discovery and private push routes do not themselves hit CalDAV.
+    /// Ask the upstream root for an authenticated principal; never follow a redirect.
+    pub async fn verify_principal(&self, auth: &reqwest::header::HeaderValue) -> Result<bool> {
+        let response=self.client.request(reqwest::Method::from_bytes(b"PROPFIND")?,self.collection.join("/")?).header(reqwest::header::AUTHORIZATION,auth.clone()).header("Depth","0").header("Content-Type","application/xml").body(r#"<d:propfind xmlns:d="DAV:"><d:prop><d:current-user-principal/></d:prop></d:propfind>"#).send().await?;
+        if matches!(response.status().as_u16(), 401 | 403) {
+            return Ok(false);
+        }
+        ensure!(
+            response.status().as_u16() == 207,
+            "upstream principal unavailable"
+        );
+        let bytes = limited_body(response).await?;
+        let doc = Document::parse(std::str::from_utf8(&bytes)?)?;
+        Ok(doc
+            .root_element()
+            .children()
+            .filter(|n| n.has_tag_name((DAV, "response")))
+            .flat_map(|n| n.children())
+            .filter(|n| n.has_tag_name((DAV, "propstat")))
+            .any(|n| {
+                child(n, DAV, "status")
+                    .and_then(|s| s.text())
+                    .and_then(|s| s.split_whitespace().nth(1))
+                    == Some("200")
+                    && child(n, DAV, "prop")
+                        .and_then(|p| child(p, DAV, "current-user-principal"))
+                        .and_then(|p| child(p, DAV, "href"))
+                        .and_then(|h| h.text())
+                        .is_some_and(|s| !s.trim().is_empty())
+            }))
     }
     pub fn suffix<'a>(&self, url: &'a Url) -> Result<&'a str> {
         ensure!(
@@ -112,7 +171,13 @@ impl Dav {
                 );
             }
         }
-        let res = self.report(QUERY.into()).await?;
+        let res = self
+            .report(if self.anytype_tasks {
+                QUERY.replace("<c:comp-filter name=\"VEVENT\"/>", "")
+            } else {
+                QUERY.into()
+            })
+            .await?;
         ensure!(
             res.status().as_u16() == 207,
             "query REPORT failed: {}",
@@ -189,11 +254,12 @@ impl Dav {
                     etag = etag.or_else(|| child(p, DAV, "getetag").and_then(|n| n.text()));
                 }
             }
-            let alarms = schedule::alarms(
+            let alarms = schedule::alarms_for_collection(
                 ics.context("incomplete calendar-data")?,
                 tz,
                 now - chrono::Duration::hours(1),
                 now + chrono::Duration::days(7),
+                self.anytype_tasks,
             )?;
             result.push(Resource {
                 href: suffix.into(),

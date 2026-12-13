@@ -12,3 +12,6 @@ state = "/var/lib/caldav-gateway/state.sqlite3"
 vapid_key = "/var/lib/caldav-gateway/vapid.pem"
 # Leave false for the read-only scheduling trial. DAV editing is independent.
 enable_push = false
+# Optional: use the configured upstream account for client DAV and push registration.
+# When true, no CALDAV_GATEWAY_PASSWORD is required.
+use_upstream_auth = false

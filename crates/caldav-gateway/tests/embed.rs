@@ -6,6 +6,8 @@ async fn embedding_needs_neither_a_listener_nor_cli_secrets_and_releases_the_db_
     let dir = tempfile::tempdir().unwrap();
     let c = GatewayConfig {
         collection: "https://upstream.invalid/work/".into(),
+        upstream_ip: None,
+        anytype_tasks: false,
         upstream_user: "up".into(),
         owner: "me".into(),
         public_origin: "https://calendar.invalid/".into(),

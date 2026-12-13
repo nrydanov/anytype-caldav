@@ -25,6 +25,11 @@ use std::{
 pub struct GatewayConfig {
     pub collection: String,
     pub upstream_user: String,
+    /// Optional direct route to this collection host; hostname and TLS checks are unchanged.
+    pub upstream_ip: Option<std::net::IpAddr>,
+    /// Also consume absolute DISPLAY alarms from tasks in a mixed Anytype collection.
+    #[serde(default)]
+    pub anytype_tasks: bool,
     pub owner: String,
     pub public_origin: String,
     pub timezone: String,
@@ -114,8 +119,11 @@ impl GatewayConfig {
         let url: Url = self.collection.parse()?;
         ensure!(url.scheme() == "https", "use an HTTPS collection URL");
         ensure!(!password.is_empty(), "missing upstream password");
+        let mut reader =
+            dav::Dav::new(url, self.upstream_user.clone(), password, self.upstream_ip)?;
+        reader.anytype_tasks = self.anytype_tasks;
         Ok((
-            dav::Dav::new(url, self.upstream_user.clone(), password)?,
+            reader,
             self.timezone
                 .parse()
                 .map_err(|_| anyhow::anyhow!("invalid time zone"))?,
@@ -209,6 +217,10 @@ impl Gateway {
     pub fn router(self: &Arc<Self>, password: &str) -> Result<axum::Router> {
         ensure!(!password.is_empty(), "empty gateway password");
         Ok(web::router(self.clone(), password))
+    }
+    /// Same single-owner gateway, but interactive authentication is delegated to the upstream.
+    pub fn upstream_auth_router(self: &Arc<Self>) -> axum::Router {
+        web::upstream_router(self.clone())
     }
     /// Optional polling driver. Drop the future to stop both loops, or call the individual methods instead.
     pub async fn run(&self, poll: Duration) -> Result<()> {

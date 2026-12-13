@@ -21,16 +21,35 @@ const MAX: usize = 2 * 1024 * 1024;
 #[derive(Clone)]
 struct Http {
     gateway: Arc<Gateway>,
-    auth: [u8; 32],
+    auth: Option<[u8; 32]>,
 }
 pub(crate) fn router(gateway: Arc<Gateway>, password: &str) -> Router {
     let basic =
         base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", gateway.owner, password));
     let app = Http {
         gateway,
-        auth: Sha256::digest(format!("Basic {basic}")).into(),
+        auth: Some(Sha256::digest(format!("Basic {basic}")).into()),
     };
     Router::new().fallback(handle).with_state(app)
+}
+pub(crate) fn upstream_router(gateway: Arc<Gateway>) -> Router {
+    Router::new().fallback(handle).with_state(Http {
+        gateway,
+        auth: None,
+    })
+}
+fn for_account(header: &axum::http::HeaderValue, account: &str) -> bool {
+    header
+        .to_str()
+        .ok()
+        .and_then(|s| s.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Basic"))
+        .and_then(|(_, v)| base64::engine::general_purpose::STANDARD.decode(v).ok())
+        .is_some_and(|pair| {
+            pair.iter()
+                .position(|b| *b == b':')
+                .is_some_and(|i| &pair[..i] == account.as_bytes() && pair.len() > i + 1)
+        })
 }
 async fn handle(State(http): State<Http>, req: Request) -> Response {
     let app = http.gateway;
@@ -45,11 +64,29 @@ async fn handle(State(http): State<Http>, req: Request) -> Response {
             _ => StatusCode::NOT_FOUND.into_response(),
         };
     }
-    if !req
-        .headers()
-        .get("authorization")
-        .is_some_and(|h| bool::from(Sha256::digest(h.as_bytes()).as_slice().ct_eq(&http.auth)))
-    {
+    let incoming = req.headers().get("authorization");
+    let authorized = match (&http.auth, incoming) {
+        (Some(hash), Some(h)) => bool::from(Sha256::digest(h.as_bytes()).as_slice().ct_eq(hash)),
+        (None, Some(h)) if for_account(h, app.dav.account()) => {
+            if path.starts_with("/push/")
+                || path == "/status"
+                || method == Method::OPTIONS
+                || matches!(
+                    path.trim_end_matches('/'),
+                    "" | "/dav" | "/dav/principal" | "/dav/calendars"
+                )
+            {
+                match app.dav.verify_principal(h).await {
+                    Ok(value) => value,
+                    Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
+                }
+            } else {
+                true
+            } // The resource handler forwards this very credential, never the poller's password.
+        }
+        _ => false,
+    };
+    if !authorized {
         return (
             StatusCode::UNAUTHORIZED,
             [("www-authenticate", "Basic realm=\"Calendar gateway\"")],
@@ -85,7 +122,16 @@ async fn handle(State(http): State<Http>, req: Request) -> Response {
         )
             .into_response();
     }
-    match dav_api(&app, &path, method, &parts.headers, &body).await {
+    match dav_api(
+        &app,
+        &path,
+        method,
+        &parts.headers,
+        &body,
+        http.auth.is_none(),
+    )
+    .await
+    {
         Ok(r) => r,
         Err(_) => {
             eprintln!("DAV request could not be completed");
@@ -122,6 +168,9 @@ async fn push_api(a: &Gateway, path: &str, body: &[u8]) -> Response {
                 .any(|u| {
                     u.origin() == a.origin.origin()
                         && u.path().trim_end_matches('/') == LOCAL.trim_end_matches('/')
+                        || (u.origin() == a.dav.collection.origin()
+                            && u.path().trim_end_matches('/')
+                                == a.dav.collection.path().trim_end_matches('/'))
                 });
             match a.register_device(&reg.sub, muted) {
                 Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -209,6 +258,7 @@ async fn dav_api(
     method: Method,
     headers: &HeaderMap,
     body: &[u8],
+    passthrough: bool,
 ) -> Result<Response> {
     let home = path.trim_end_matches('/') == "/dav/calendars";
     if matches!(
@@ -242,7 +292,16 @@ async fn dav_api(
         return Ok(StatusCode::FORBIDDEN.into_response());
     }
     let dest = a.dav.collection.join(suffix)?;
-    let mut request = a.dav.request(method.clone(), dest.clone())?;
+    let auth = if passthrough {
+        Some(
+            headers
+                .get("authorization")
+                .context("missing client credential")?,
+        )
+    } else {
+        None
+    };
+    let mut request = a.dav.request_as(method.clone(), dest.clone(), auth)?;
     for key in [
         "content-type",
         "if-match",
