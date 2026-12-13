@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/calendar-web-push", "crates/caldav-gateway"]
+members = ["crates/calendar-text", "crates/calendar-web-push", "crates/caldav-gateway"]
 resolver = "3"
 
 [package]
@@ -14,6 +14,7 @@ default = ["builtin-push"]
 builtin-push = ["dep:calendar-web-push"]
 
 [dependencies]
+calendar-text = { path = "crates/calendar-text" }
 calendar-web-push = { path = "crates/calendar-web-push", optional = true }
 anytype = "=0.5.0"
 anytype-rpc = "=0.5.0"

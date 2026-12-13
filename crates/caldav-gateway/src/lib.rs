@@ -6,6 +6,7 @@ mod schedule;
 mod tests;
 mod web;
 use anyhow::{Context, Result, ensure};
+use calendar_text::Language;
 pub use calendar_web_push::BrowserSubscription;
 use calendar_web_push::{Notification, PushError, PushTransport, ensure_vapid_key};
 use chrono::Utc;
@@ -87,20 +88,28 @@ impl Gateway {
     ) -> Result<()> {
         let _pass = self.dispatch_guard.lock().await;
         for _ in 0..32 {
-            let Some(j) = self.db()?.next(now(), 3600)? else {
+            let now = now();
+            let Some(j) = self.db()?.next(now, 3600)? else {
                 break;
             };
             let start = chrono::DateTime::from_timestamp(j.alarm.start, 0)
                 .context("invalid start")?
                 .with_timezone(&self.tz);
+            let sent_at = chrono::DateTime::from_timestamp(now, 0)
+                .context("invalid dispatch time")?
+                .with_timezone(&self.tz);
+            let body = if j.alarm.all_day {
+                Language::Ru.describe_day(j.alarm.anchor, start.date_naive(), sent_at.date_naive())
+            } else {
+                Language::Ru.describe_time(j.alarm.anchor, start, sent_at)
+            };
             let n = Notification {
                 title: j.alarm.title.clone(),
-                body: format!("{}", start.format("%Y-%m-%d %H:%M %Z")),
+                body,
                 url: None,
                 tag: Some(format!("alarm-{}", j.id)),
                 day: Some(start.date_naive()),
             };
-            let now = now();
             match tokio::time::timeout(Duration::from_secs(15), send(j.sub.clone(), n)).await {
                 Ok(Ok(())) => self.db()?.record(&j, true, 0)?,
                 Ok(Err(PushError::Rejected(_))) => self.db()?.forget(&j.sub.endpoint)?,

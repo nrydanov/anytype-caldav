@@ -7,13 +7,7 @@ use crate::{
     model::{CalendarValue, Task},
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReminderAnchor {
-    Deadline,
-    Scheduled,
-    /// The start of an event.
-    Start,
-}
+pub use calendar_text::ReminderAnchor;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReminderMoment {

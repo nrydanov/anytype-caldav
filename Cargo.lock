@@ -238,6 +238,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.23.1",
+ "calendar-text",
  "calendar-web-push",
  "chrono",
  "chrono-tz",
@@ -627,6 +628,7 @@ dependencies = [
  "anyhow",
  "axum",
  "base64 0.23.1",
+ "calendar-text",
  "calendar-web-push",
  "chrono",
  "chrono-tz",
@@ -643,6 +645,14 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+]
+
+[[package]]
+name = "calendar-text"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
 ]
 
 [[package]]

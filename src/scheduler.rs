@@ -461,38 +461,12 @@ fn notification_for(
     }
 }
 
-/// Describes when the anchor date falls, phrased against `now`.
-///
-/// The wording is deliberately not derived from the lead time that produced
-/// the reminder. A push held back by the late window can arrive after the
-/// deadline it warns about, and "through 15 minutes" would then be a lie; the
-/// only honest source is the distance from the moment of sending.
 fn describe(moment: ReminderMoment, now: DateTime<Utc>, tz: Tz, language: Language) -> String {
-    let today = now.with_timezone(&tz).date_naive();
+    let now = now.with_timezone(&tz);
     match moment.value {
-        CalendarValue::AllDay(day) => {
-            format!(
-                "{} {}",
-                language.anchor(moment.anchor, day < today),
-                language.day(day, today)
-            )
-        }
+        CalendarValue::AllDay(day) => language.describe_day(moment.anchor, day, now.date_naive()),
         CalendarValue::Instant(at) => {
-            let local = at.with_timezone(&tz);
-            let day = local.date_naive();
-            let time = language.at(local.format("%H:%M"));
-            let when = if at > now && day == today {
-                // Only today needs "in N minutes": for any other day the day
-                // itself already answers "why now".
-                format!(
-                    "{} — {} {time}",
-                    language.in_time(at - now),
-                    language.day(day, today)
-                )
-            } else {
-                format!("{} {time}", language.day(day, today))
-            };
-            format!("{} {when}", language.anchor(moment.anchor, at <= now))
+            language.describe_time(moment.anchor, at.with_timezone(&tz), now)
         }
     }
 }
@@ -1231,6 +1205,7 @@ mod tests {
 
         assert!(at(18, 59).contains("через минуту"), "{}", at(18, 59));
         assert!(at(18, 57).contains("через 3 минуты"), "{}", at(18, 57));
+        assert!(at(18, 39).contains("через 21 минуту"), "{}", at(18, 39));
         assert!(at(18, 45).contains("через 15 минут"), "{}", at(18, 45));
         assert!(at(18, 0).contains("через час"), "{}", at(18, 0));
         assert!(at(16, 0).contains("через 3 часа"), "{}", at(16, 0));

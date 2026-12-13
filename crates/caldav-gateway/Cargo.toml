@@ -5,6 +5,7 @@ edition = "2024"
 license-file = "../../LICENSE"
 
 [dependencies]
+calendar-text = { path = "../calendar-text" }
 anyhow = "1"
 axum = "0.8.9"
 base64 = "0.23.1"

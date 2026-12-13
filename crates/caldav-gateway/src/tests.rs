@@ -353,6 +353,8 @@ async fn push_registration_requires_auth_ready_and_honors_mute() {
             at: 10,
             start: 10,
             title: "meeting".into(),
+            anchor: calendar_text::ReminderAnchor::Start,
+            all_day: false,
         }],
     };
     a.db()
@@ -428,4 +430,117 @@ async fn upstream_auth_passes_client_secret_and_protects_local_apis() {
             )
         }
     }
+}
+
+#[tokio::test]
+async fn reminder_text_uses_local_days_and_actual_dispatch_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut g = app(dir.path(), "https://up.example/work/".parse().unwrap());
+    g.tz = chrono_tz::Europe::Saratov;
+    g.db().unwrap().register(&sub("phone"), false).unwrap();
+    // 23:35 local time. Midnight with an explicit time is not an all-day event.
+    let now = date("2026-12-01T19:35:00Z");
+    let mut events = String::new();
+    for (id, start) in [
+        ("early", "20261201T195000Z"),
+        ("late", "20261201T193000Z"),
+        ("midnight", "20261201T200000Z"),
+        ("day", "20261202"),
+        ("later", "20261204T060000Z"),
+    ] {
+        events += &event(start, "")
+            .replace("event1", id)
+            .replace("TRIGGER:-PT5M", "TRIGGER;VALUE=DATE-TIME:20261201T193000Z");
+    }
+    events += "BEGIN:VTODO\r\nUID:task\r\nDUE;VALUE=DATE:20261201\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER;VALUE=DATE-TIME:20261201T193000Z\r\nEND:VALARM\r\nEND:VTODO\r\n";
+    let alarms =
+        schedule::alarms_for_collection(&calendar(&events), g.tz, now - Delta::hours(1), now, true)
+            .unwrap();
+    g.db()
+        .unwrap()
+        .apply(
+            &db::Snapshot {
+                full: true,
+                token: None,
+                removed: vec![],
+                updates: vec![db::Resource {
+                    href: "events.ics".into(),
+                    etag: "one".into(),
+                    alarms,
+                }],
+            },
+            now.timestamp(),
+        )
+        .unwrap();
+    let mut sent = Vec::new();
+    g.dispatch(
+        |_, n| {
+            sent.push(n);
+            std::future::ready(Ok(()))
+        },
+        || now.timestamp(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        sent.iter().map(|n| n.body.as_str()).collect::<Vec<_>>(),
+        [
+            "Начало через 15 минут — сегодня в 23:50",
+            "Началось сегодня в 23:30",
+            "Начало завтра в 00:00",
+            "Начало завтра",
+            "Начало 4 декабря в 10:00",
+            "Дедлайн сегодня",
+        ]
+    );
+    assert_eq!(sent[2].day, Some(date("2026-12-02T00:00:00Z").date_naive()));
+}
+
+#[test]
+fn upgrading_alarm_metadata_preserves_deliveries_and_refreshes_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.db");
+    let mut db = Db::open(&path, "owner").unwrap();
+    let snapshot = db::Snapshot {
+        full: true,
+        token: Some("first".into()),
+        removed: vec![],
+        updates: vec![db::Resource {
+            href: "day.ics".into(),
+            etag: "one".into(),
+            alarms: vec![schedule::Alarm {
+                uid: "event".into(),
+                occurrence: 100,
+                at: 90,
+                start: 100,
+                title: "Day".into(),
+                anchor: calendar_text::ReminderAnchor::Start,
+                all_day: true,
+            }],
+        }],
+    };
+    db.apply(&snapshot, 90).unwrap();
+    db.register(&sub("phone"), false).unwrap();
+    let sent = db.next(90, 60).unwrap().unwrap();
+    db.record(&sent, true, 0).unwrap();
+    db.register(&sub("mac"), false).unwrap();
+    drop(db);
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "ALTER TABLE alarms DROP COLUMN anchor; ALTER TABLE alarms DROP COLUMN all_day;",
+        )
+        .unwrap();
+    let mut db = Db::open(&path, "owner").unwrap();
+    assert_eq!(db.checkpoint().unwrap().full_at, None);
+    assert_eq!(db.next(91, 60).unwrap().unwrap().id, sent.id);
+    db.apply(&snapshot, 92).unwrap();
+    drop(db);
+    let db = Db::open(&path, "owner").unwrap();
+    assert_eq!(db.checkpoint().unwrap().full_at, Some(92));
+    let pending = db.next(93, 60).unwrap().unwrap();
+    assert_eq!(pending.sub, sub("mac"));
+    assert!(pending.alarm.all_day);
+    db.record(&pending, true, 0).unwrap();
+    assert!(db.next(94, 60).unwrap().is_none());
 }

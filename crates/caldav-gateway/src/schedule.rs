@@ -1,5 +1,6 @@
 //! Normalize a complete VEVENT resource into concrete alarms. No network or SQL.
 use anyhow::{Context, Result, anyhow, ensure};
+use calendar_text::ReminderAnchor;
 use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use chrono_tz::Tz;
 use ical::{parser::ical::component::IcalEvent, property::Property};
@@ -12,6 +13,8 @@ pub struct Alarm {
     pub at: i64,
     pub start: i64,
     pub title: String,
+    pub anchor: ReminderAnchor,
+    pub all_day: bool,
 }
 fn prop<'a>(props: &'a [Property], name: &str) -> Option<&'a Property> {
     props.iter().find(|p| p.name.eq_ignore_ascii_case(name))
@@ -105,6 +108,13 @@ pub fn alarms_for_collection(
         let uid = value(prop(props, "UID").context("missing UID")?)?;
         let dt = prop(props, "DTSTART").context("missing DTSTART")?;
         let start = date(dt, value(dt)?, tz)?;
+        let all_day = value(dt)?.len() == 8;
+        // Anytype publishes an event's deadline as a separate VEVENT.
+        let anchor = if anytype_tasks && uid.ends_with("-deadline") {
+            ReminderAnchor::Deadline
+        } else {
+            ReminderAnchor::Start
+        };
         let rid = prop(props, "RECURRENCE-ID")
             .map(|r| date(r, value(r)?, tz))
             .transpose()?
@@ -140,7 +150,7 @@ pub fn alarms_for_collection(
                     date(end, value(end)?, tz)? - start
                 } else if let Some(d) = prop(props, "DURATION") {
                     duration(value(d)?)?
-                } else if value(dt)?.len() == 8 {
+                } else if all_day {
                     Duration::days(1)
                 } else {
                     Duration::zero()
@@ -154,6 +164,8 @@ pub fn alarms_for_collection(
             at: at.timestamp(),
             start: st,
             title: title.clone(),
+            anchor,
+            all_day,
         };
         for at in absolute {
             if from <= at && at <= to {
@@ -239,16 +251,23 @@ pub fn alarms_for_collection(
                 if fire < from || fire > to {
                     continue;
                 }
-                let anchor = prop(props, "DUE")
-                    .or_else(|| prop(props, "DTSTART"))
-                    .map(|p| date(p, value(p)?, tz))
-                    .transpose()?
-                    .map_or(fire.timestamp(), |v| v.timestamp());
+                let (anchor, property) = match prop(props, "DUE") {
+                    Some(due) => (ReminderAnchor::Deadline, Some(due)),
+                    None => (ReminderAnchor::Scheduled, prop(props, "DTSTART")),
+                };
+                let (start, all_day) = if let Some(p) = property {
+                    let raw = value(p)?;
+                    (date(p, raw, tz)?.timestamp(), raw.len() == 8)
+                } else {
+                    (fire.timestamp(), false)
+                };
                 out.push(Alarm {
                     uid: uid.into(),
-                    occurrence: anchor,
+                    occurrence: start,
                     at: fire.timestamp(),
-                    start: anchor,
+                    start,
+                    anchor,
+                    all_day,
                     title: prop(props, "SUMMARY")
                         .and_then(|p| p.value.clone())
                         .unwrap_or_else(|| "Task".into()),

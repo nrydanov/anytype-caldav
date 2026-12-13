@@ -1,0 +1,9 @@
+[package]
+name = "calendar-text"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../LICENSE"
+
+[dependencies]
+chrono = "0.4.45"
+serde = { version = "1", features = ["derive"] }

@@ -1,6 +1,7 @@
 //! One configured owner and collection per database. Never merge two scopes.
 use crate::schedule::Alarm;
 use anyhow::{Result, ensure};
+use calendar_text::ReminderAnchor;
 use calendar_web_push::BrowserSubscription;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
@@ -29,7 +30,7 @@ pub struct Job {
 pub struct Db(Connection);
 impl Db {
     pub fn open(path: &Path, scope: &str) -> Result<Self> {
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
 CREATE TABLE IF NOT EXISTS config(scope TEXT PRIMARY KEY, synced INTEGER, token TEXT, full_at INTEGER, vapid_public TEXT);
 CREATE TABLE IF NOT EXISTS resources(href TEXT PRIMARY KEY, etag TEXT NOT NULL);
@@ -47,6 +48,17 @@ CREATE TABLE IF NOT EXISTS attempts(alarm INTEGER NOT NULL REFERENCES alarms ON 
             )
         } else {
             conn.execute("INSERT INTO config(scope) VALUES(?)", [scope])?;
+        }
+        if !conn.column_exists(None, "alarms", "anchor")? {
+            // Refresh metadata from ICS on the next sync, retaining pending jobs
+            // and delivery history even if the upstream is currently offline.
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "ALTER TABLE alarms ADD COLUMN anchor TEXT NOT NULL DEFAULT 'start';
+                 ALTER TABLE alarms ADD COLUMN all_day INTEGER NOT NULL DEFAULT 0;
+                 UPDATE config SET full_at=NULL;",
+            )?;
+            tx.commit()?;
         }
         Ok(Self(conn))
     }
@@ -94,7 +106,27 @@ CREATE TABLE IF NOT EXISTS attempts(alarm INTEGER NOT NULL REFERENCES alarms ON 
             tx.execute("INSERT INTO present VALUES(?)", [&r.href])?;
             tx.execute("INSERT INTO resources VALUES(?,?) ON CONFLICT(href) DO UPDATE SET etag=excluded.etag",params![r.href,r.etag])?;
             for a in &r.alarms {
-                tx.execute("INSERT INTO alarms(href,uid,occurrence,fire,start,title,seen) VALUES(?,?,?,?,?,?,1) ON CONFLICT(href,uid,occurrence,fire) DO UPDATE SET start=excluded.start,title=excluded.title,seen=1",params![r.href,a.uid,a.occurrence,a.at,a.start,a.title])?;
+                let anchor = match a.anchor {
+                    ReminderAnchor::Start => "start",
+                    ReminderAnchor::Deadline => "deadline",
+                    ReminderAnchor::Scheduled => "scheduled",
+                };
+                tx.execute(
+                    "INSERT INTO alarms(href,uid,occurrence,fire,start,title,anchor,all_day,seen)
+                     VALUES(?,?,?,?,?,?,?,?,1) ON CONFLICT(href,uid,occurrence,fire) DO UPDATE SET
+                     start=excluded.start,title=excluded.title,anchor=excluded.anchor,
+                     all_day=excluded.all_day,seen=1",
+                    params![
+                        r.href,
+                        a.uid,
+                        a.occurrence,
+                        a.at,
+                        a.start,
+                        a.title,
+                        anchor,
+                        a.all_day
+                    ],
+                )?;
             }
         }
         tx.execute("DELETE FROM alarms WHERE seen=0", [])?;
@@ -127,7 +159,7 @@ CREATE TABLE IF NOT EXISTS attempts(alarm INTEGER NOT NULL REFERENCES alarms ON 
             .collect()
     }
     pub fn next(&self, now: i64, late: i64) -> Result<Option<Job>> {
-        let mut s=self.0.prepare("SELECT a.id,a.uid,a.occurrence,a.fire,a.start,a.title,d.data FROM alarms a CROSS JOIN devices d LEFT JOIN attempts t ON t.alarm=a.id AND t.endpoint=d.endpoint WHERE a.fire BETWEEN ? AND ? AND NOT d.muted AND coalesce(t.done,0)=0 AND coalesce(t.retry,0)<=? ORDER BY a.fire,a.id LIMIT 1")?;
+        let mut s=self.0.prepare("SELECT a.id,a.uid,a.occurrence,a.fire,a.start,a.title,a.anchor,a.all_day,d.data FROM alarms a CROSS JOIN devices d LEFT JOIN attempts t ON t.alarm=a.id AND t.endpoint=d.endpoint WHERE a.fire BETWEEN ? AND ? AND NOT d.muted AND coalesce(t.done,0)=0 AND coalesce(t.retry,0)<=? ORDER BY a.fire,a.id LIMIT 1")?;
         let row = s
             .query_row(params![now - late, now, now], |r| {
                 Ok((
@@ -138,8 +170,14 @@ CREATE TABLE IF NOT EXISTS attempts(alarm INTEGER NOT NULL REFERENCES alarms ON 
                         at: r.get(3)?,
                         start: r.get(4)?,
                         title: r.get(5)?,
+                        anchor: match r.get::<_, String>(6)?.as_str() {
+                            "deadline" => ReminderAnchor::Deadline,
+                            "scheduled" => ReminderAnchor::Scheduled,
+                            _ => ReminderAnchor::Start,
+                        },
+                        all_day: r.get(7)?,
                     },
-                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(8)?,
                 ))
             })
             .optional()?;
