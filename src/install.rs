@@ -17,6 +17,7 @@
 //! gRPC, and only when a session token is given; it adds the missing
 //! properties after what the header shows and removes nothing.
 
+use futures::TryStreamExt;
 use std::collections::BTreeMap;
 
 use anytype::{
@@ -97,6 +98,21 @@ pub const SCHEMA: &[PropertySpec] = &[
     // An event's own deadline, served as an entry of its own (events.rs).
     plain("deadline", "Deadline", PropertyFormat::Date),
 ];
+
+const PEOPLE_SCHEMA: &[PropertySpec] = &[
+    plain("email", "Email", PropertyFormat::Email),
+    plain("attendees", "Attendees", PropertyFormat::Objects),
+    plain("organizer", "Organizer", PropertyFormat::Objects),
+];
+
+const PROFILE: TypeSpec = TypeSpec {
+    key: crate::anytype_source::PROFILE_TYPE_KEY,
+    name: "Person",
+    plural_name: "People",
+    layout: TypeLayout::Profile,
+    properties: &["email"],
+    header: &[],
+};
 
 /// A type the server reads and writes objects of.
 #[derive(Debug)]
@@ -321,6 +337,7 @@ pub async fn run(
     space_id: &str,
     apply: bool,
     grpc_available: bool,
+    event_people: bool,
 ) -> Result<(), InstallError> {
     // A space the account cannot read answers 404; one joined a moment ago
     // may be readable and still empty, which the property list shows.
@@ -331,8 +348,8 @@ pub async fn run(
         Err(err) => return Err(err.into()),
         Ok(_) => {}
     }
-    let mut changes = create_properties(client, space_id, apply).await?;
-    changes |= prepare_types(client, space_id, apply).await?;
+    let mut changes = create_properties(client, space_id, apply, event_people).await?;
+    changes |= prepare_types(client, space_id, apply, event_people).await?;
     if grpc_available {
         changes |= set_headers(client, space_id, apply).await?;
     } else {
@@ -352,6 +369,7 @@ async fn create_properties(
     client: &AnytypeClient,
     space_id: &str,
     apply: bool,
+    event_people: bool,
 ) -> Result<bool, InstallError> {
     let existing = client
         .properties(space_id)
@@ -362,7 +380,10 @@ async fn create_properties(
     if !space_is_loaded(&existing) {
         return Err(InstallError::NotLoaded(space_id.to_string()));
     }
-    let steps = plan(SCHEMA, &existing).map_err(InstallError::Schema)?;
+    let mut steps = plan(SCHEMA, &existing).map_err(InstallError::Schema)?;
+    if event_people {
+        steps.extend(plan(PEOPLE_SCHEMA, &existing).map_err(InstallError::Schema)?);
+    }
 
     let mut missing = Vec::new();
     for step in &steps {
@@ -452,8 +473,30 @@ async fn prepare_types(
     client: &AnytypeClient,
     space_id: &str,
     apply: bool,
+    event_people: bool,
 ) -> Result<bool, InstallError> {
-    let types = types_by_key(client, space_id).await?;
+    let mut types = types_by_key(client, space_id).await?;
+    // /types omits hidden bundled types. A profile object still identifies
+    // its type, and GET by id returns the complete current property list.
+    if event_people && !types.contains_key(PROFILE.key) {
+        let first = client
+            .search_in(space_id)
+            .types([PROFILE.key])
+            .limit(1)
+            .execute()
+            .await?
+            .into_stream()
+            .try_next()
+            .await?;
+        if let Some(typ) = first.and_then(|object| object.r#type)
+            && typ.key == PROFILE.key
+        {
+            let full = client.get_type(space_id, typ.id).get().await?;
+            if full.key == PROFILE.key && !full.archived {
+                types.insert(full.key.clone(), full);
+            }
+        }
+    }
     let properties = if apply {
         properties_by_key(client, space_id).await?
     } else {
@@ -461,13 +504,24 @@ async fn prepare_types(
     };
 
     let mut changes = false;
-    for spec in TYPES {
+    for spec in TYPES.iter().chain(event_people.then_some(&PROFILE)) {
+        let mut wanted = spec.properties.to_vec();
+        if event_people && matches!(spec.key, "event" | "recurring_event") {
+            wanted.extend(["attendees", "organizer"]);
+        }
         let Some(typ) = types.get(spec.key) else {
+            if spec.key == PROFILE.key {
+                // The bundled profile type can be hidden from /types. Never
+                // create a second type with the same reserved key.
+                println!(
+                    "  check   profile not listed by REST; ensure Email is on Person in Anytype"
+                );
+                continue;
+            }
             changes = true;
             println!("  create  type {} \"{}\"", spec.key, spec.name);
             if apply {
-                let listed = spec
-                    .properties
+                let listed = wanted
                     .iter()
                     .map(|key| type_property(&properties, key))
                     .collect::<Result<Vec<_>, _>>()?;
@@ -491,7 +545,7 @@ async fn prepare_types(
         };
 
         let listed: Vec<&str> = typ.properties.iter().map(|p| p.key.as_str()).collect();
-        let missing = missing_keys(&listed, spec.properties);
+        let missing = missing_keys(&listed, &wanted);
         if missing.is_empty() {
             println!("  ok      type {} {}", spec.key, typ.id);
             continue;

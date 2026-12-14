@@ -132,6 +132,9 @@ all_day_time = "09:00"
 # writable = true
 # Serve objects of type `event` as a second collection, events/.
 # events = true
+# Synchronize meeting attendees and organizers via profile.email. New addresses
+# create people visible to the space. Run init first. Does not send mail.
+# event_people = true
 # Serve events inside the task calendar instead of events/, so the space shows
 # as one calendar. Only the flat calendar is affected: with tasks split by
 # assignee, events stay in events/. Needs events = true.

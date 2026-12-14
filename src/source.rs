@@ -19,6 +19,8 @@ pub enum SourceError {
     /// More objects than `max_objects`.
     #[error("{0}")]
     TooManyObjects(String),
+    #[error("multiple people have the same email; resolve the duplicate in Anytype")]
+    AmbiguousEmail,
     /// A write names a tag the space does not have. Tags are made in
     /// Anytype, not by a calendar client.
     #[error("the {key} property has no option {name:?}")]
@@ -33,6 +35,7 @@ impl SourceError {
             Self::Transport(_) => "anytype unavailable",
             Self::Schema(_) => "exporter misconfigured",
             Self::TooManyObjects(_) => "source too large",
+            Self::AmbiguousEmail => "ambiguous email",
             Self::UnknownOption { .. } => "unknown option",
         }
     }

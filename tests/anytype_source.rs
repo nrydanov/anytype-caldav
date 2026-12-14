@@ -747,3 +747,166 @@ fn without_a_space_the_spaces_are_listed_to_pick_from() {
     assert!(listed.contains("(no name): id-own"), "{listed}");
     assert!(listed.contains(&format!("Team: {SPACE}")), "{listed}");
 }
+
+mod meeting_people {
+    use super::*;
+    use anytype_caldav::{
+        anytype_source::build_client,
+        events::{AnytypeEvents, EventPatch, EventStore, PeoplePatch, Person, parse_event},
+    };
+    use serde_json::{Value, json};
+
+    const GUEST: &str = "bafyreicccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    const MEETING: &str = "bafyreidddddddddddddddddddddddddddddddddddddddddddddddddddd";
+
+    fn store(fixture: &ScriptedHttpFixture) -> AnytypeEvents {
+        ensure_token();
+        let client = build_client(&AnytypeConfig {
+            url: fixture.base_url(),
+            space_id: SPACE.into(),
+            type_key: "task".into(),
+            max_objects: 5000,
+            grpc_url: None,
+        })
+        .unwrap();
+        AnytypeEvents::new(client, SPACE.into()).with_event_people(true)
+    }
+
+    fn profile(id: &str, name: &str, address: &str, links: &[&str]) -> Value {
+        json!({"id":id, "name":name, "archived":false, "type":null, "space_id":SPACE,
+        "properties":[
+            {"name":"Email", "format":"email", "key":"email", "id":"p-email", "email":address},
+            {"name":"Links", "format":"objects", "key":"links", "id":"p-links", "objects":links}
+        ]})
+    }
+
+    fn alice() -> Value {
+        profile(ALICE, "Alice", "Alice@Example.org", &[ALICE_PARTICIPANT])
+    }
+
+    fn meeting() -> Value {
+        json!({"id":MEETING, "name":"Meeting", "archived":false, "type":null, "space_id":SPACE,
+        "properties":[
+            {"name":"Attendees", "format":"objects", "key":"attendees", "id":"p-guests", "objects":[ALICE_PARTICIPANT, GUEST,"unlisted"]},
+            {"name":"Organizer", "format":"objects", "key":"organizer", "id":"p-host", "objects":[ALICE]}
+        ]})
+    }
+
+    fn single(object: Value) -> ScriptedHttpResponse {
+        ScriptedHttpResponse::new(
+            StatusCode::OK,
+            ScriptedHttpContentType::Json,
+            json!({"object":object}).to_string(),
+        )
+    }
+
+    fn patch() -> EventPatch {
+        let people = parse_event(concat!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:test\r\n",
+            "ATTENDEE;CN=Guest:mailto:guest@example.org\r\n",
+            "ATTENDEE;CN=Do not rename:mailto:alice@example.org\r\n",
+            "ORGANIZER:mailto:guest@example.org\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        ))
+        .unwrap()
+        .people;
+        EventPatch {
+            people: PeoplePatch {
+                attendees: Some(people.attendees),
+                organizer: Some(people.organizer),
+                keep: vec![],
+            },
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn reuses_a_member_and_creates_one_external_profile_even_when_also_organizer() {
+        let guest = profile(GUEST, "Guest", "guest@example.org", &[]);
+        let fixture = ScriptedHttpFixture::start(vec![
+            page(&alice().to_string(), false, 1),
+            single(guest),
+            single(meeting()),
+        ])
+        .await
+        .unwrap();
+        store(&fixture).create("test", &patch()).await.unwrap();
+        let requests = fixture.finish().await.unwrap();
+        assert_eq!(requests.len(), 3);
+        let body = |i: usize| serde_json::from_slice::<Value>(requests[i].body()).unwrap();
+        assert_eq!(body(0)["types"], json!(["profile"]));
+        assert_eq!(body(1)["type_key"], "profile");
+        assert_eq!(body(1)["name"], "Guest");
+        assert_eq!(
+            body(1)["properties"],
+            json!([{"key":"email","email":"guest@example.org"}])
+        );
+        assert_eq!(body(2)["type_key"], "event");
+        let event = body(2);
+        let props = event["properties"].as_array().unwrap();
+        assert!(props.contains(&json!({"key":"attendees","objects":[GUEST,ALICE]})));
+        assert!(props.contains(&json!({"key":"organizer","objects":[GUEST]})));
+    }
+
+    #[tokio::test]
+    async fn both_member_and_profile_ids_resolve_and_unknown_links_survive_removal() {
+        let guest = profile(GUEST, "Guest", "guest@example.org", &[]);
+        let fixture = ScriptedHttpFixture::start(vec![
+            page(&meeting().to_string(), false, 1),
+            page(&format!("{},{}", alice(), guest), false, 2),
+            single(alice()),
+            page("", false, 0),
+            single(meeting()),
+        ])
+        .await
+        .unwrap();
+        let store = store(&fixture);
+        let event = store.list().await.unwrap().pop().unwrap();
+        let people = event.people;
+        assert_eq!(people.attendees.len(), 2);
+        assert_eq!(people.attendees[0].email, "alice@example.org");
+        assert_eq!(people.attendees[1].email, "guest@example.org");
+        assert_eq!(people.unlisted, ["unlisted"]);
+        assert_eq!(
+            people.organizer,
+            Some(Person {
+                email: "alice@example.org".into(),
+                name: Some("Alice".into())
+            })
+        );
+        assert_eq!(store.principal(ALICE).await.unwrap(), people.organizer);
+        store
+            .update(
+                MEETING,
+                &EventPatch {
+                    people: PeoplePatch {
+                        attendees: Some(vec![]),
+                        keep: people.unlisted,
+                        organizer: Some(None),
+                    },
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let requests = fixture.finish().await.unwrap();
+        let update = requests.last().unwrap();
+        assert_eq!(update.method(), "PATCH");
+        let body: Value = serde_json::from_slice(update.body()).unwrap();
+        assert_eq!(
+            body["properties"],
+            json!([{"key":"attendees","objects":["unlisted"]}, {"key":"organizer","objects":[]}])
+        );
+    }
+
+    #[tokio::test]
+    async fn ambiguous_email_refuses_the_write_before_creating_anyone() {
+        let duplicate = profile(GUEST, "Someone else", "alice@example.org", &[]);
+        let fixture =
+            ScriptedHttpFixture::start(vec![page(&format!("{},{}", alice(), duplicate), false, 2)])
+                .await
+                .unwrap();
+        let err = store(&fixture).create("test", &patch()).await.unwrap_err();
+        assert!(matches!(err, SourceError::AmbiguousEmail));
+        assert_eq!(fixture.finish().await.unwrap().len(), 1);
+    }
+}

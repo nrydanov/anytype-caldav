@@ -166,14 +166,29 @@ pub async fn handle(
                 prop_text("d:displayname", "Anytype"),
             ],
         )]),
-        ("PROPFIND", PRINCIPAL) => multistatus(vec![response(
-            PRINCIPAL,
-            &[
+        ("PROPFIND", PRINCIPAL) => {
+            let mut props = vec![
                 "<d:resourcetype><d:principal/></d:resourcetype>".to_string(),
                 prop_href("c:calendar-home-set", HOME),
                 prop_href("d:current-user-principal", PRINCIPAL),
-            ],
-        )]),
+            ];
+            if let (Reader::Person(id), Some(service)) = (&reader, &state.events) {
+                match service.source.principal(id).await {
+                    Ok(Some(person)) => {
+                        props.push(prop_href(
+                            "c:calendar-user-address-set",
+                            &format!("mailto:{}", person.email),
+                        ));
+                        if let Some(name) = person.name {
+                            props.push(prop_text("d:displayname", &name));
+                        }
+                    }
+                    Ok(None) => (),
+                    Err(err) => warn!(%err, "cannot read calendar user's address"),
+                }
+            }
+            multistatus(vec![response(PRINCIPAL, &props)])
+        }
         ("PROPFIND", HOME) => home::home_set(&state, &reader, &names, &settings_storage).await,
         (_, _) if path.starts_with(SETTINGS) && state.documents.is_some() => {
             let store = state.documents.clone().expect("checked");
@@ -239,7 +254,7 @@ fn source_failure(err: &SourceError) -> Response {
             unavailable("anytype unavailable")
         }
         SourceError::Schema(_) => status(StatusCode::INTERNAL_SERVER_ERROR),
-        SourceError::UnknownOption { .. } => Response::builder()
+        SourceError::UnknownOption { .. } | SourceError::AmbiguousEmail => Response::builder()
             .status(StatusCode::FORBIDDEN)
             .body(Body::from(err.to_string()))
             .expect("static response"),

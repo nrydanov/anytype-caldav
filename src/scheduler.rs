@@ -739,6 +739,7 @@ mod tests {
     fn event(id: &str, leads: &[&str]) -> Event {
         Event {
             object_id: id.into(),
+            people: Default::default(),
             name: "Семинар".into(),
             // 10:00 Saratov.
             start: AnytypeDate::parse("2026-08-30T06:00:00Z"),

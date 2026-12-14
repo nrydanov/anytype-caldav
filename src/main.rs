@@ -200,7 +200,14 @@ async fn init(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let client = build_client(&config.anytype)?;
     println!("space {}", config.anytype.space_id);
-    install::run(&client, &config.anytype.space_id, apply, grpc_available).await?;
+    install::run(
+        &client,
+        &config.anytype.space_id,
+        apply,
+        grpc_available,
+        config.caldav.event_people,
+    )
+    .await?;
     Ok(())
 }
 
@@ -534,6 +541,7 @@ async fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
                     build_client(&config.anytype)?,
                     config.anytype.space_id.clone(),
                 )
+                .with_event_people(config.caldav.event_people)
                 .with_series_objects(config.series.events),
             ),
             config.calendar.clone(),
