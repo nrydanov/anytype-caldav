@@ -1140,6 +1140,13 @@ mod writes {
         }
 
         fn apply(event: &mut Event, patch: &EventPatch) {
+            if let Some(attendees) = &patch.people.attendees {
+                event.people.attendees = attendees.clone();
+                event.people.unlisted = patch.people.keep.clone();
+            }
+            if let Some(organizer) = &patch.people.organizer {
+                event.people.organizer = organizer.clone();
+            }
             if let Some(name) = &patch.name {
                 event.name = name.clone();
             }
@@ -1181,6 +1188,16 @@ mod writes {
 
         #[async_trait]
         impl EventStore for Events {
+            async fn principal(
+                &self,
+                id: &str,
+            ) -> Result<Option<anytype_caldav::events::Person>, SourceError> {
+                assert_eq!(id, ALICE);
+                Ok(Some(anytype_caldav::events::Person {
+                    email: "alice@example.org".into(),
+                    name: Some("Alice & Co".into()),
+                }))
+            }
             async fn list(&self) -> Result<Vec<Event>, SourceError> {
                 Ok(self.events.lock().unwrap().clone())
             }
@@ -1238,6 +1255,7 @@ mod writes {
         fn lecture(id: &str) -> Event {
             Event {
                 object_id: id.into(),
+                people: Default::default(),
                 name: "Лекция".into(),
                 start: AnytypeDate::parse("2026-09-20T09:50:00Z"),
                 end: AnytypeDate::parse("2026-09-20T11:20:00Z"),
@@ -1270,6 +1288,14 @@ mod writes {
             calendar_names: anytype_caldav::caldav::CalendarNames,
         ) -> (Router, Arc<Events>) {
             let (_, tasks) = writable();
+            with_event_store(merged, calendar_names, tasks)
+        }
+
+        fn with_event_store(
+            merged: bool,
+            calendar_names: anytype_caldav::caldav::CalendarNames,
+            tasks: Arc<Store>,
+        ) -> (Router, Arc<Events>) {
             let events = Arc::new(Events::default());
             events.events.lock().unwrap().push(lecture("bafyreieee"));
             let mut undated = lecture("bafyreiundated");
@@ -1308,7 +1334,7 @@ mod writes {
                     feed,
                     allowed_origins: Arc::new(Vec::new()),
                     push: None,
-                    caldav: Some(Arc::new(Credentials::new("me", "pw"))),
+                    caldav: Some(Arc::new(Credentials::new("me", "pw").with_accounts(SECRET))),
                     writer: Some(tasks),
                     events: Some(Arc::new(service)),
                     events_in_tasks: merged,
@@ -1388,6 +1414,81 @@ mod writes {
                     .to_string(),
                 ics,
             )
+        }
+
+        #[tokio::test]
+        async fn calino_discovers_only_the_personal_logins_organizer_address() {
+            let (_, tasks) = grouped();
+            let (router, _) = with_event_store(false, Default::default(), tasks);
+            let path = "/dav/principal/";
+            let (_, _, shared) = send(&router, "PROPFIND", path, Some("0"), PROBE).await;
+            assert!(!shared.contains("calendar-user-address-set"));
+            let (status, personal) =
+                send_as(&router, &account(ALICE), "PROPFIND", path, PROBE).await;
+            assert_eq!(status, StatusCode::MULTI_STATUS);
+            assert!(personal.contains(
+                "<c:calendar-user-address-set><d:href>mailto:alice@example.org</d:href>"
+            ));
+            assert!(personal.contains("<d:displayname>Alice &amp; Co</d:displayname>"));
+        }
+
+        #[tokio::test]
+        async fn meeting_people_survive_put_and_can_be_removed_without_losing_unlisted_people() {
+            let (router, events) = with_events();
+            events.events.lock().unwrap()[0]
+                .people
+                .unlisted
+                .push("no-email".into());
+            let path = "/dav/calendars/events/bafyreieee.ics";
+            let (etag, original) = get_event(&router, "bafyreieee").await;
+            let edited = original.replace(
+                "END:VEVENT",
+                concat!(
+                    "ORGANIZER;CN=Alice:mailto:alice@example.org\r\n",
+                    "ATTENDEE;CN=\"Петров, Пётр\":MAILTO:Guest@example.org\r\n",
+                    "ATTENDEE:mailto:guest@example.org\r\n",
+                    "ATTENDEE:mailto:alice@example.org\r\nEND:VEVENT"
+                ),
+            );
+            let (status, _) = put(&router, path, Some(("If-Match", &etag)), &edited).await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+            let (updated, ics) = get_event(&router, "bafyreieee").await;
+            assert_ne!(updated, etag);
+            assert_eq!(ics.matches("ATTENDEE").count(), 2, "{ics}");
+            assert!(ics.contains("Петров, Пётр"), "{ics}");
+            assert!(ics.contains("mailto:guest@example.org"));
+            assert!(ics.contains("ORGANIZER;CN=\"Alice\":mailto:alice@example.org"));
+            let (status, _) = put(&router, path, Some(("If-Match", &updated)), &ics).await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+            assert_eq!(get_event(&router, "bafyreieee").await.0, updated);
+            let cleared = ics
+                .lines()
+                .filter(|line| !line.starts_with("ATTENDEE") && !line.starts_with("ORGANIZER"))
+                .collect::<Vec<_>>()
+                .join("\r\n");
+            let (status, _) = put(&router, path, Some(("If-Match", &updated)), &cleared).await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+            let stored = &events.events.lock().unwrap()[0].people;
+            assert_eq!(stored.unlisted, ["no-email"]);
+            assert!(stored.attendees.is_empty() && stored.organizer.is_none());
+        }
+
+        #[tokio::test]
+        async fn a_non_mailbox_attendee_cannot_silently_replace_existing_guests() {
+            let (router, _) = with_events();
+            let (etag, ics) = get_event(&router, "bafyreieee").await;
+            for address in ["urn:uuid:invalid", "mailto:no-at", "mailto:a@b?cc=c@d"] {
+                let edited =
+                    ics.replace("END:VEVENT", &format!("ATTENDEE:{address}\r\nEND:VEVENT"));
+                let (status, _) = put(
+                    &router,
+                    "/dav/calendars/events/bafyreieee.ics",
+                    Some(("If-Match", &etag)),
+                    &edited,
+                )
+                .await;
+                assert_eq!(status, StatusCode::FORBIDDEN);
+            }
         }
 
         #[tokio::test]

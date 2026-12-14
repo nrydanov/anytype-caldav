@@ -149,7 +149,7 @@ async fn put_event(
 ) -> Response {
     let if_match = header_text(headers, header::IF_MATCH).filter(|v| v != "*");
     let if_none_match = header_text(headers, header::IF_NONE_MATCH);
-    debug!(resource = name, body, "caldav event put body");
+    debug!(resource = name, body_bytes = body.len(), "caldav event put");
     let incoming = match ev::parse_series(body) {
         Ok(incoming) => incoming,
         Err(err) => {

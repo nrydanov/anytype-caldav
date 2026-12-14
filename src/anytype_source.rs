@@ -21,10 +21,10 @@ use crate::{
 };
 
 /// The bundled type of the objects a space keeps for the people in it.
-const PROFILE_TYPE_KEY: &str = "profile";
+pub(crate) const PROFILE_TYPE_KEY: &str = "profile";
 
 /// Space memberships are addressed as `_participant_<space>_<identity>`.
-const PARTICIPANT_PREFIX: &str = "_participant_";
+pub(crate) const PARTICIPANT_PREFIX: &str = "_participant_";
 
 /// The people a task can be assigned to, read once per refresh.
 #[derive(Default)]

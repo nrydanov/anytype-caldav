@@ -34,10 +34,14 @@ use crate::{
     writeback::{Moment, moment, terminated, to_anytype},
 };
 
+mod people;
+pub use people::{People, PeoplePatch, Person};
+
 pub const EVENT_TYPE: &str = "event";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Event {
+    pub people: People,
     pub object_id: String,
     pub name: String,
     pub start: Option<AnytypeDate>,
@@ -80,6 +84,7 @@ pub fn deadline_entry(event: &Event, language: Language) -> Option<Event> {
         return None;
     }
     Some(Event {
+        people: People::default(),
         object_id: event.object_id.clone(),
         name: language.deadline_entry(&event.name),
         start: Some(event.deadline.clone()?),
@@ -311,6 +316,7 @@ fn vevent_for(
         vevent.description(&crate::render::app_link(url));
     }
     let mut vevent = vevent.done();
+    event.people.render(&mut vevent);
     for tag in &event.tags {
         vevent.add_multi_property("CATEGORIES", tag);
     }
@@ -408,6 +414,7 @@ pub fn resource_for(
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct IncomingEvent {
+    pub people: People,
     pub uid: Option<String>,
     pub summary: Option<String>,
     pub start: Option<DatePerhapsTime>,
@@ -437,6 +444,7 @@ pub struct IncomingSeries {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct EventPatch {
+    pub people: PeoplePatch,
     pub name: Option<String>,
     pub start: Option<Option<String>>,
     pub end: Option<Option<String>>,
@@ -459,7 +467,8 @@ pub struct EventPatch {
 
 impl EventPatch {
     pub fn is_empty(&self) -> bool {
-        self.name.is_none()
+        self.people.is_empty()
+            && self.name.is_none()
             && self.start.is_none()
             && self.end.is_none()
             && self.location.is_none()
@@ -485,9 +494,11 @@ pub enum EventWriteError {
     NoMaster,
     #[error("RDATE is not supported")]
     Rdate,
+    #[error("ATTENDEE and ORGANIZER must be single mailto addresses")]
+    InvalidMailbox,
 }
 
-fn incoming(event: &icalendar::Event) -> IncomingEvent {
+fn incoming(event: &icalendar::Event) -> Result<IncomingEvent, EventWriteError> {
     let mut leads: Vec<Duration> = event
         .components()
         .iter()
@@ -514,7 +525,8 @@ fn incoming(event: &icalendar::Event) -> IncomingEvent {
             })
         })
         .collect();
-    IncomingEvent {
+    Ok(IncomingEvent {
+        people: People::parse(event)?,
         uid: event.get_uid().map(str::to_string),
         summary: event
             .get_summary()
@@ -535,7 +547,7 @@ fn incoming(event: &icalendar::Event) -> IncomingEvent {
         exdates,
         recurrence_id: event.get_recurrence_id(),
         sequence: event.get_sequence(),
-    }
+    })
 }
 
 pub fn parse_series(body: &str) -> Result<IncomingSeries, EventWriteError> {
@@ -552,6 +564,8 @@ pub fn parse_series(body: &str) -> Result<IncomingSeries, EventWriteError> {
     let (masters, replacements): (Vec<IncomingEvent>, Vec<IncomingEvent>) = events
         .into_iter()
         .map(incoming)
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
         .partition(|e| e.recurrence_id.is_none());
     let mut masters = masters.into_iter();
     match (masters.next(), masters.len()) {
@@ -689,12 +703,14 @@ pub fn event_patch_for_update(
     if names != current_names {
         patch.reminders = Some(names);
     }
+    patch.people = incoming.people.changes_from(&current.people);
     patch.tags = tags_patch(&current.tags, &incoming.categories);
     patch
 }
 
 pub fn event_patch_for_create(incoming: &IncomingEvent, config: &CalendarConfig) -> EventPatch {
     EventPatch {
+        people: incoming.people.changes_from(&People::default()),
         tags: (!incoming.categories.is_empty()).then(|| incoming.categories.clone()),
         rrule: None,
         exdates: None,
@@ -889,6 +905,10 @@ pub fn plan_series_create(
 /// in tests.
 #[async_trait::async_trait]
 pub trait EventStore: Send + Sync {
+    /// The address a signed-in person can use as organizer (not scheduling).
+    async fn principal(&self, _id: &str) -> Result<Option<Person>, SourceError> {
+        Ok(None)
+    }
     async fn list(&self) -> Result<Vec<Event>, SourceError>;
     async fn get(&self, object_id: &str) -> Result<Option<Event>, SourceError>;
     async fn create(&self, uid: &str, patch: &EventPatch) -> Result<String, SourceError>;
@@ -905,10 +925,13 @@ pub struct AnytypeEvents {
     /// Serve `recurring_event` objects as series and make a series from the
     /// client one of them: set when the series generator makes events.
     series_objects: bool,
+    event_people: bool,
+    profile_writes: tokio::sync::Mutex<()>,
 }
 
-fn to_event(object: &Object) -> Event {
+fn to_event(object: &Object, directory: &people::Directory) -> Event {
     Event {
+        people: directory.people(object),
         object_id: object.id.clone(),
         name: object
             .name
@@ -958,7 +981,14 @@ impl AnytypeEvents {
             client,
             space_id,
             series_objects: false,
+            event_people: false,
+            profile_writes: tokio::sync::Mutex::new(()),
         }
+    }
+
+    pub fn with_event_people(mut self, on: bool) -> Self {
+        self.event_people = on;
+        self
     }
 
     pub fn with_series_objects(mut self, on: bool) -> Self {
@@ -1005,12 +1035,40 @@ impl AnytypeEvents {
         if let Some(occurrence) = &patch.occurrence {
             out.push(serde_json::json!({ "key": "occurrence", "date": occurrence }));
         }
+        out.extend(self.people_properties(&patch.people).await?);
         Ok(out)
+    }
+
+    async fn event_directory(&self, objects: &[Object]) -> Result<people::Directory, SourceError> {
+        if self.event_people
+            && objects.iter().any(|object| {
+                ["attendees", "organizer"].iter().any(|key| {
+                    object
+                        .get_property_array(key)
+                        .is_some_and(|links| !links.is_empty())
+                })
+            })
+        {
+            self.directory().await
+        } else {
+            Ok(people::Directory::default())
+        }
     }
 }
 
 #[async_trait::async_trait]
 impl EventStore for AnytypeEvents {
+    async fn principal(&self, id: &str) -> Result<Option<Person>, SourceError> {
+        if !self.event_people {
+            return Ok(None);
+        }
+        match self.client.object(&self.space_id, id).get().await {
+            Ok(profile) if !profile.archived => Ok(Person::profile(&profile)),
+            Ok(_) | Err(anytype::error::AnytypeError::NotFound { .. }) => Ok(None),
+            Err(err) => Err(transport(err)),
+        }
+    }
+
     async fn list(&self) -> Result<Vec<Event>, SourceError> {
         let started = Instant::now();
         let types = if self.series_objects {
@@ -1030,7 +1088,7 @@ impl EventStore for AnytypeEvents {
         while let Some(object) = stream.next().await {
             let object = object.map_err(transport)?;
             if !object.archived {
-                events.push(to_event(&object));
+                events.push(object);
             }
         }
         debug!(
@@ -1038,12 +1096,19 @@ impl EventStore for AnytypeEvents {
             elapsed_ms = started.elapsed().as_millis(),
             "anytype event listing finished"
         );
-        Ok(events)
+        let directory = self.event_directory(&events).await?;
+        Ok(events
+            .iter()
+            .map(|object| to_event(object, &directory))
+            .collect())
     }
 
     async fn get(&self, object_id: &str) -> Result<Option<Event>, SourceError> {
         match self.client.object(&self.space_id, object_id).get().await {
-            Ok(object) if !object.archived => Ok(Some(to_event(&object))),
+            Ok(object) if !object.archived => {
+                let directory = self.event_directory(std::slice::from_ref(&object)).await?;
+                Ok(Some(to_event(&object, &directory)))
+            }
             Ok(_) => Ok(None),
             Err(anytype::error::AnytypeError::NotFound { .. }) => Ok(None),
             Err(err) => {
@@ -1374,6 +1439,7 @@ mod tests {
 
     fn event(start: Option<&str>, end: Option<&str>) -> Event {
         Event {
+            people: Default::default(),
             object_id: "ev1".into(),
             name: "Лекция".into(),
             start: start.and_then(AnytypeDate::parse),

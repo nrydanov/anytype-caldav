@@ -149,6 +149,27 @@ nothing, the refresh fails and every property the type offers is logged:
 WARN property available on type task property=key:due_date id:bafy... name:"Deadline" format:Date
 ```
 
+### Meeting guests (opt-in)
+
+Set `events = true` and `event_people = true` under `[caldav]`. Run `init`
+first to review the changes, then `init --apply` before starting the server.
+It adds `email` (Email) on `profile`, and `attendees` and `organizer` (Objects)
+on `event` and `recurring_event`. If the bundled `profile` type is hidden and
+there are no profiles to identify it, check its Email property in Anytype.
+Fill in the email on existing people first: names alone are not identifiers.
+
+- CalDAV `ATTENDEE` and `ORGANIZER` use `mailto:`. Writes match addresses
+  case-insensitively. An unknown address creates a **profile visible in the
+  shared space**, using the supplied name or the address. This does not grant
+  access or create a login. Removing a guest only removes the event link.
+- The server does not rename existing profiles or guess between duplicates.
+  People without a usable email are not sent to clients; their attendee links
+  survive edits. Keep one organizer per meeting.
+- A personal login advertises the profile's email to Calino as its organizer
+  address. The shared login has no personal address. All readers of the events
+  calendar see the guest list. **No invitations are sent** and RSVP, roles and
+  attendance statuses are not stored.
+
 ## Commands
 
 | Command | What it does |

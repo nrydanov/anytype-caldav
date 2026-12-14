@@ -181,6 +181,8 @@ struct RawCaldav {
     #[serde(default)]
     events: bool,
     #[serde(default)]
+    event_people: bool,
+    #[serde(default)]
     events_in_tasks: bool,
     #[serde(default)]
     settings: bool,
@@ -433,6 +435,8 @@ pub struct CaldavConfig {
     pub writable: bool,
     /// Serve objects of type `event` as a second collection, `events/`.
     pub events: bool,
+    /// Sync attendees and organizer via profile objects, creating missing people.
+    pub event_people: bool,
     /// Serve events inside the flat task collection instead of `events/`, so
     /// that a space without grouping by assignee shows as one calendar.
     pub events_in_tasks: bool,
@@ -859,6 +863,11 @@ impl Config {
             tasks: name("tasks_name", &raw.caldav.tasks_name, defaults.tasks)?,
             events: name("events_name", &raw.caldav.events_name, defaults.events)?,
         };
+        if raw.caldav.event_people && !raw.caldav.events {
+            return Err(ConfigError::Invalid(
+                "caldav.event_people needs caldav.events = true".into(),
+            ));
+        }
         if raw.caldav.events_in_tasks && !raw.caldav.events {
             return Err(ConfigError::Invalid(
                 "caldav.events_in_tasks needs caldav.events = true".into(),
@@ -933,6 +942,7 @@ impl Config {
                 username: caldav_username,
                 writable: raw.caldav.enabled && raw.caldav.writable,
                 events: raw.caldav.enabled && raw.caldav.events,
+                event_people: raw.caldav.event_people,
                 events_in_tasks: raw.caldav.enabled && raw.caldav.events_in_tasks,
                 settings: raw.caldav.enabled && raw.caldav.settings,
                 names: calendar_names,
@@ -1409,6 +1419,24 @@ allowed_origins = ["https://calino.io"]
             .unwrap_err()
             .to_string();
         assert!(err.contains("caldav.tasks_name"), "{err}");
+    }
+
+    #[test]
+    fn creating_people_is_opt_in_and_needs_events() {
+        let caldav = format!("{}\n[caldav]\nenabled = true", base());
+        assert!(
+            !load(&format!("{caldav}\nevents = true"))
+                .unwrap()
+                .caldav
+                .event_people
+        );
+        assert!(load(&format!("{caldav}\nevent_people = true")).is_err());
+        assert!(
+            load(&format!("{caldav}\nevents = true\nevent_people = true"))
+                .unwrap()
+                .caldav
+                .event_people
+        );
     }
 
     #[test]
