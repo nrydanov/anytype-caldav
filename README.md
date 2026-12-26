@@ -82,6 +82,11 @@ The compose kit runs that fork at the domain's root when asked to
 Served elsewhere, Calino has to reach the server through a CORS proxy, as
 Calino's README describes, since the CalDAV routes send no CORS headers.
 
+For Apple Calendar, set the server path to `/dav/principal/` if automatic
+setup cannot find the calendar home. With `[caldav] settings = true`,
+the server remembers calendar names, descriptions, colors and order per
+reader. These settings are stored in SQLite, not in Anytype.
+
 ## Run from source
 
 You need a running Anytype and an API key for it.

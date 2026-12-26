@@ -49,7 +49,6 @@ use crate::{
     source::SourceError,
 };
 use events::events_route;
-use names::rename;
 use paths::{is_calendar, normalize, tasks_key};
 use settings::settings_route;
 use tasks::tasks_route;
@@ -189,7 +188,7 @@ pub async fn handle(
         }
         ("PROPPATCH", _) if state.documents.is_some() && is_calendar(&path) => {
             let store = state.documents.clone().expect("checked");
-            rename(&store, &names, &path, &body)
+            names::patch(&store, &names, &path, &body)
         }
         (_, _) if path.starts_with(EVENTS) && state.events.is_some() => {
             let service = state.events.clone().expect("checked");

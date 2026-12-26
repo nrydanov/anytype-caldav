@@ -454,12 +454,23 @@ impl StateStore {
 
     /// Every document of a collection, oldest name first.
     pub fn documents(&self, collection: &str) -> Result<Vec<(String, String)>, StateError> {
+        self.documents_with_prefix(collection, "")
+    }
+
+    /// Read a calendar's property values from a single SQLite snapshot.
+    pub(crate) fn documents_with_prefix(
+        &self,
+        collection: &str,
+        prefix: &str,
+    ) -> Result<Vec<(String, String)>, StateError> {
         let connection = self.connection()?;
-        let mut statement = connection.prepare(
-            "SELECT name, body FROM client_documents WHERE collection = ?1 ORDER BY name",
+        let mut statement = connection.prepare_cached(
+            "SELECT name, body FROM client_documents WHERE collection = ?1
+             AND substr(name, 1, length(?2)) = ?2 ORDER BY name",
         )?;
-        let rows =
-            statement.query_map(params![collection], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let rows = statement.query_map(params![collection, prefix], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
@@ -472,13 +483,34 @@ impl StateStore {
     }
 
     pub fn put_document(&self, collection: &str, name: &str, body: &str) -> Result<(), StateError> {
-        self.connection()?.execute(
-            "INSERT INTO client_documents (collection, name, body, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (collection, name) DO UPDATE
-             SET body = excluded.body, updated_at_ms = excluded.updated_at_ms",
-            params![collection, name, body, Utc::now().timestamp_millis()],
-        )?;
+        self.patch_documents(collection, [(name, Some(body))])
+    }
+
+    /// Apply ordered WebDAV set/remove instructions as one SQLite transaction.
+    pub(crate) fn patch_documents<'a>(
+        &self,
+        collection: &str,
+        changes: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+    ) -> Result<(), StateError> {
+        let mut db = self.connection()?;
+        let tx = db.transaction()?;
+        for (name, value) in changes {
+            if let Some(body) = value {
+                tx.execute(
+                    "INSERT INTO client_documents (collection, name, body, updated_at_ms)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT (collection, name) DO UPDATE
+                     SET body = excluded.body, updated_at_ms = excluded.updated_at_ms",
+                    params![collection, name, body, Utc::now().timestamp_millis()],
+                )?;
+            } else {
+                tx.execute(
+                    "DELETE FROM client_documents WHERE collection = ?1 AND name = ?2",
+                    params![collection, name],
+                )?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 

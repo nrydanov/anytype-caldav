@@ -560,11 +560,101 @@ mod settings {
             home.contains("<d:displayname>Anytype</d:displayname>"),
             "{home}"
         );
+    }
 
-        // Anything but a name is still refused.
-        let color = r#"<propertyupdate xmlns="DAV:"><set><prop><calendar-color xmlns="http://apple.com/ns/ical/">#ff0000</calendar-color></prop></set></propertyupdate>"#;
-        let (status, _, _) = send(&router, "PROPPATCH", tasks, None, color).await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
+    #[tokio::test]
+    async fn apple_calendar_properties_round_trip_without_a_rename() {
+        let (router, _directory) = router_with_documents();
+        let tasks = "/dav/calendars/tasks/";
+        let color = r##"<propertyupdate xmlns="DAV:"><set><prop><calendar-color xmlns="http://apple.com/ns/ical/">#ff0000ff</calendar-color></prop></set></propertyupdate>"##;
+        let (status, _, body) = send(&router, "PROPPATCH", tasks, None, color).await;
+        assert_eq!(status, StatusCode::MULTI_STATUS);
+        assert!(body.contains("<a:calendar-color/>"));
+        let order = r#"<D:propertyupdate xmlns:D="DAV:" xmlns:A="http://apple.com/ns/ical/"><D:set><D:prop><A:calendar-order>3</A:calendar-order></D:prop></D:set></D:propertyupdate>"#;
+        let (status, _, body) = send(&router, "PROPPATCH", tasks, None, order).await;
+        assert_eq!(status, StatusCode::MULTI_STATUS);
+        assert!(body.contains("<a:calendar-order/>"));
+        for (path, depth) in [(tasks, "0"), ("/dav/calendars/", "1")] {
+            let (_, _, body) = send(&router, "PROPFIND", path, Some(depth), "").await;
+            assert!(body.contains("<d:displayname>Anytype</d:displayname>"));
+            assert!(body.contains("<a:calendar-order>3</a:calendar-order>"));
+            assert!(body.contains("<a:calendar-color>#ff0000ff</a:calendar-color>"));
+        }
+        let remove = r#"<propertyupdate xmlns="DAV:"><remove><prop><calendar-color xmlns="http://apple.com/ns/ical/"/></prop></remove></propertyupdate>"#;
+        for _ in 0..2 {
+            let (status, _, _) = send(&router, "PROPPATCH", tasks, None, remove).await;
+            assert_eq!(status, StatusCode::MULTI_STATUS);
+        }
+        let (_, _, body) = send(&router, "PROPFIND", tasks, Some("0"), "").await;
+        assert!(!body.contains("calendar-color"));
+        assert!(body.contains("<a:calendar-order>3</a:calendar-order>"));
+    }
+
+    /// Calino sends both color properties together with the name and description.
+    #[tokio::test]
+    async fn calino_updates_a_calendar_then_apple_sets_its_order() {
+        let (router, _directory) = router_with_documents();
+        let tasks = "/dav/calendars/tasks/";
+        let body = r#"<propertyupdate xmlns="DAV:"><set><prop>
+            <displayname>A &amp; B</displayname>
+            <C:calendar-description xmlns:C="urn:ietf:params:xml:ns:caldav">&lt;test&gt;</C:calendar-description>
+            <ICAL:calendar-color xmlns:ICAL="http://apple.com/ns/ical/">#185a74</ICAL:calendar-color>
+            <ICAL:COLOR xmlns:ICAL="urn:ietf:params:xml:ns:icalendar">#185a74</ICAL:COLOR>
+        </prop></set></propertyupdate>"#;
+        let (status, _, result) = send(&router, "PROPPATCH", tasks, None, body).await;
+        assert_eq!(status, StatusCode::MULTI_STATUS);
+        assert!(result.contains("200 OK") && result.contains("<i:COLOR/>"));
+        let order = r#"<propertyupdate xmlns="DAV:" xmlns:A="http://apple.com/ns/ical/">
+          <set><prop><A:calendar-order>1</A:calendar-order></prop></set>
+          <remove><prop><A:calendar-order/></prop></remove>
+          <set><prop><A:calendar-order>7</A:calendar-order></prop></set>
+        </propertyupdate>"#;
+        for path in [tasks, "/dav/calendars/calino-settings/"] {
+            let (status, _, body) = send(&router, "PROPPATCH", path, None, order).await;
+            assert_eq!(status, StatusCode::MULTI_STATUS);
+            assert!(body.contains("200 OK"));
+        }
+        let (_, _, body) = send(&router, "PROPFIND", "/dav/calendars/", Some("1"), "").await;
+        let xml = roxmltree::Document::parse(&body).unwrap();
+        let value = |ns, name| {
+            xml.descendants()
+                .find(|n| n.has_tag_name((ns, name)))
+                .and_then(|n| n.text())
+        };
+        assert_eq!(value("DAV:", "displayname"), Some("A & B"));
+        assert_eq!(
+            value("urn:ietf:params:xml:ns:caldav", "calendar-description"),
+            Some("<test>")
+        );
+        assert_eq!(
+            value("http://apple.com/ns/ical/", "calendar-color"),
+            Some("#185a74")
+        );
+        assert_eq!(
+            value("urn:ietf:params:xml:ns:icalendar", "COLOR"),
+            Some("#185a74")
+        );
+        assert_eq!(
+            value("http://calino.app/ns/", "X-CALINO-SETTINGS-CALENDAR"),
+            Some("1")
+        );
+        assert_eq!(
+            body.matches("<a:calendar-order>7</a:calendar-order>")
+                .count(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn protected_fields_block_the_entire_patch() {
+        let (router, _directory) = router_with_documents();
+        let tasks = "/dav/calendars/tasks/";
+        let patch = rename_body("New name").replace("</prop>", "<getetag>changed</getetag></prop>");
+        let (status, _, body) = send(&router, "PROPPATCH", tasks, None, &patch).await;
+        assert_eq!(status, StatusCode::MULTI_STATUS);
+        assert!(body.contains("403 Forbidden") && body.contains("424 Failed Dependency"));
+        let (_, _, body) = send(&router, "PROPFIND", tasks, Some("0"), "").await;
+        assert!(!body.contains("New name"));
     }
 
     #[tokio::test]

@@ -99,7 +99,7 @@ pub(super) fn report_responses<'a>(
 
 pub(super) fn collection_props(
     components: &[&str],
-    name: &str,
+    properties: &[String],
     ctag: &str,
     writable: bool,
 ) -> Vec<String> {
@@ -107,9 +107,8 @@ pub(super) fn collection_props(
         .iter()
         .map(|component| format!("<c:comp name=\"{component}\"/>"))
         .collect();
-    vec![
+    let mut props = vec![
         "<d:resourcetype><d:collection/><c:calendar/></d:resourcetype>".to_string(),
-        prop_text("d:displayname", name),
         format!(
             "<c:supported-calendar-component-set>{components}</c:supported-calendar-component-set>"
         ),
@@ -121,7 +120,9 @@ pub(super) fn collection_props(
         } else {
             "<d:current-user-privilege-set><d:privilege><d:read/></d:privilege></d:current-user-privilege-set>".to_string()
         },
-    ]
+    ];
+    props.extend_from_slice(properties);
+    props
 }
 
 pub(super) fn unescape(value: &str) -> String {
@@ -160,7 +161,7 @@ pub(super) fn prop_href(name: &str, href: &str) -> String {
 
 pub(super) fn multistatus(responses: Vec<String>) -> Response {
     let body = format!(
-        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<d:multistatus xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\" xmlns:cs=\"http://calendarserver.org/ns/\" xmlns:a=\"http://apple.com/ns/ical/\">{}</d:multistatus>",
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<d:multistatus xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\" xmlns:cs=\"http://calendarserver.org/ns/\" xmlns:a=\"http://apple.com/ns/ical/\" xmlns:i=\"urn:ietf:params:xml:ns:icalendar\">{}</d:multistatus>",
         responses.concat()
     );
     Response::builder()
@@ -175,7 +176,7 @@ pub(super) fn options() -> Response {
     let out = response.headers_mut();
     out.insert(
         header::ALLOW,
-        HeaderValue::from_static("OPTIONS, GET, HEAD, PROPFIND, REPORT, PUT, DELETE"),
+        HeaderValue::from_static("OPTIONS, GET, HEAD, PROPFIND, PROPPATCH, REPORT, PUT, DELETE"),
     );
     out.insert("DAV", HeaderValue::from_static("1, 3, calendar-access"));
     response
@@ -190,7 +191,7 @@ pub(super) fn status(code: StatusCode) -> Response {
 
 /// XML text escaping. `calendar-data` must be escaped, not raw: a SUMMARY
 /// with `&` or `<` would otherwise break the document for the whole listing.
-fn escape(value: &str) -> String {
+pub(super) fn escape(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for c in value.chars() {
         match c {

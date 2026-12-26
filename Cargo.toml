@@ -2,7 +2,7 @@
 name = "anytype-caldav"
 description = "CalDAV server, iCalendar feed and Web Push reminders over one Anytype space"
 license-file = "LICENSE"
-version = "0.1.0"
+version = "0.2.8"
 edition = "2024"
 
 [dependencies]
@@ -26,6 +26,7 @@ prost-types = "0.14"
 icalendar = "0.17.13"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
 rrule = "0.14"
+roxmltree = "0.21.3"
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"

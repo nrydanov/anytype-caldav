@@ -32,7 +32,13 @@ pub(super) fn settings_collection_props(store: &StateStore, storage: &str) -> Ve
             )
         })
         .unwrap_or_else(|_| "\"unknown\"".to_string());
-    let mut props = collection_props(&["VEVENT"], SETTINGS_DISPLAY_NAME, &ctag, true);
+    let properties = super::names::properties(
+        Some(store),
+        &format!("{storage}properties"),
+        SETTINGS,
+        SETTINGS_DISPLAY_NAME,
+    );
+    let mut props = collection_props(&["VEVENT"], &properties, &ctag, true);
     // The marker Calino looks for; without it the client makes a calendar of
     // its own, which this server does not allow.
     props.push(format!(
@@ -91,9 +97,9 @@ pub(super) fn settings_route(
                 })
                 .collect(),
         ),
-        // The collection is already marked; a client setting properties on it
-        // is told the write went nowhere rather than that it failed.
-        ("PROPPATCH", SETTINGS, _) => multistatus(vec![response(SETTINGS, &[])]),
+        ("PROPPATCH", SETTINGS, _) => {
+            super::names::patch(store, &format!("{storage}properties"), SETTINGS, body)
+        }
         ("GET" | "HEAD" | "PROPFIND", _, Some(name)) => {
             let Some(body) = store.document(storage, &name).ok().flatten() else {
                 debug!(resource = %name, "caldav settings document not found");
