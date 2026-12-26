@@ -1,12 +1,15 @@
 //! WebDAV responses: multistatus, properties, escaping and REPORT kinds.
 
+use std::collections::HashMap;
+
 use axum::{
     body::Body,
     http::{HeaderValue, StatusCode, header},
     response::Response,
 };
+use roxmltree::{Document, Node, ParsingOptions};
 
-use crate::feed::Resource;
+const CALDAV: &str = "urn:ietf:params:xml:ns:caldav";
 
 #[derive(Debug, PartialEq)]
 pub(super) enum Report {
@@ -14,87 +17,96 @@ pub(super) enum Report {
     TasksOnly,
     EventsOnly,
     SyncCollection,
+    MultiGet(Vec<String>),
+    Invalid,
 }
 
-/// Classifies a REPORT body by its text, as Calino's mock does. Prefixes are
-/// free in XML, so only local names and attribute values are looked at.
+/// Classify the root before looking for component filters. A multiget can
+/// also mention VEVENT or VTODO inside the requested calendar-data property.
 pub(super) fn report_kind(body: &str) -> Report {
-    if body.contains("sync-collection") {
+    let options = ParsingOptions {
+        nodes_limit: 100_000,
+        ..Default::default()
+    };
+    let Ok(doc) = Document::parse_with_options(body, options) else {
+        return Report::Invalid;
+    };
+    let root = doc.root_element();
+    if root.has_tag_name(("DAV:", "sync-collection")) {
         return Report::SyncCollection;
     }
-    let asks_events = body.contains("\"VEVENT\"") || body.contains("'VEVENT'");
-    let asks_tasks = body.contains("\"VTODO\"") || body.contains("'VTODO'");
-    if asks_events && !asks_tasks {
-        Report::EventsOnly
-    } else if asks_tasks && !asks_events {
-        Report::TasksOnly
-    } else {
-        Report::Tasks
+    if root.has_tag_name((CALDAV, "calendar-multiget")) {
+        return multiget_hrefs(root).map_or(Report::Invalid, Report::MultiGet);
     }
-}
-
-/// The hrefs a `calendar-multiget` REPORT names (RFC 4791 §7.9), or `None`
-/// for any other REPORT. Read by its text, as `report_kind` does: a multiget
-/// has no href outside the list of resources it asks for. A href given as a
-/// whole URL is cut down to its path.
-pub(super) fn multiget_hrefs(body: &str) -> Option<Vec<String>> {
-    if !body.contains("calendar-multiget") {
-        return None;
+    if !root.has_tag_name((CALDAV, "calendar-query")) {
+        return Report::Invalid;
     }
-    let path = |href: &str| match href.split_once("://") {
-        Some((_, rest)) => rest.find('/').map_or("", |at| &rest[at..]).to_string(),
-        None => href.to_string(),
+    let asks = |name| {
+        root.descendants()
+            .any(|n| n.has_tag_name((CALDAV, "comp-filter")) && n.attribute("name") == Some(name))
     };
-    Some(
-        body.split("href>")
-            .skip(1)
-            .step_by(2)
-            .filter_map(|piece| piece.rsplit_once('<'))
-            .map(|(href, _)| path(unescape(href.trim()).as_str()))
-            .collect(),
-    )
+    match (asks("VEVENT"), asks("VTODO")) {
+        (true, false) => Report::EventsOnly,
+        (false, true) => Report::TasksOnly,
+        _ => Report::Tasks,
+    }
 }
 
-/// The responses of a REPORT over `members`, each a href and its resource.
-/// A multiget is answered with the members it names, in its order, and with
-/// 404 for a href that names none; any other REPORT with every member.
-pub(super) fn report_responses<'a>(
-    hrefs: Option<&[String]>,
-    members: impl Iterator<Item = (String, &'a Resource)>,
-) -> Vec<String> {
-    let data = |href: &str, resource: &Resource| {
+/// CoreDAV declares `xmlns` separately on each href. Only direct DAV:href
+/// children name resources; never mistake a property for a requested URL.
+fn multiget_hrefs(root: Node<'_, '_>) -> Option<Vec<String>> {
+    let mut hrefs = Vec::new();
+    for node in root.children().filter(|n| n.has_tag_name(("DAV:", "href"))) {
+        if node.first_element_child().is_some() {
+            return None;
+        }
+        let text: String = node
+            .children()
+            .filter(|n| n.is_text())
+            .filter_map(|n| n.text())
+            .collect();
+        let uri = text.trim().parse::<axum::http::Uri>().ok()?;
+        if !uri.path().starts_with('/') {
+            return None;
+        }
+        hrefs.push(uri.path().to_owned());
+    }
+    (!hrefs.is_empty()).then_some(hrefs)
+}
+
+/// Answer a multiget in request order, including missing resources. Ordinary
+/// calendar queries already had their members filtered by the caller.
+pub(super) fn calendar_report<E: AsRef<str>, I: AsRef<str>>(
+    report: &Report,
+    members: impl Iterator<Item = (String, E, I)>,
+) -> Response {
+    let data = |href: &str, etag: &E, ics: &I| {
         response(
             href,
             &[
-                prop_text("d:getetag", &resource.etag),
+                prop_text("d:getetag", etag.as_ref()),
                 prop_text("d:getcontenttype", "text/calendar"),
-                prop_text("c:calendar-data", &resource.ics),
+                prop_text("c:calendar-data", ics.as_ref()),
             ],
         )
     };
-    let Some(hrefs) = hrefs else {
-        return members
-            .map(|(href, resource)| data(&href, resource))
-            .collect();
+    let Report::MultiGet(hrefs) = report else {
+        return multistatus(
+            members
+                .map(|(href, etag, ics)| data(&href, &etag, &ics))
+                .collect(),
+        );
     };
-    let mut found = vec![None; hrefs.len()];
-    for (href, resource) in members {
-        if let Some(at) = hrefs.iter().position(|asked| asked == &href) {
-            found[at] = Some(data(&href, resource));
-        }
-    }
-    hrefs
-        .iter()
-        .zip(found)
-        .map(|(href, found)| {
-            found.unwrap_or_else(|| {
-                format!(
-                    "<d:response><d:href>{}</d:href><d:status>HTTP/1.1 404 Not Found</d:status></d:response>",
-                    escape(href)
-                )
-            })
-        })
-        .collect()
+    let by_href: HashMap<_, _> = members
+        .map(|(href, etag, ics)| (href, (etag, ics)))
+        .collect();
+    multistatus(hrefs.iter().map(|href| match by_href.get(href) {
+        Some((etag, ics)) => data(href, etag, ics),
+        None => format!(
+            "<d:response><d:href>{}</d:href><d:status>HTTP/1.1 404 Not Found</d:status></d:response>",
+            escape(href)
+        ),
+    }).collect())
 }
 
 pub(super) fn collection_props(
@@ -123,15 +135,6 @@ pub(super) fn collection_props(
     ];
     props.extend_from_slice(properties);
     props
-}
-
-pub(super) fn unescape(value: &str) -> String {
-    value
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
 }
 
 pub(super) fn response(href: &str, props: &[String]) -> String {
@@ -212,12 +215,15 @@ mod tests {
 
     /// Calino's own bodies, from `CalDAVClient.ts` and tsdav's calendar-query.
     #[test]
-    fn reports_are_classified_by_their_text() {
+    fn reports_are_classified_by_root_and_component_filters() {
         let todo = r#"<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:getetag/><c:calendar-data/></d:prop><c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VTODO"/></c:comp-filter></c:filter></c:calendar-query>"#;
         let event = todo.replace("VTODO", "VEVENT");
         let sync = r#"<D:sync-collection xmlns:D="DAV:"><D:sync-token/><D:sync-level>1</D:sync-level></D:sync-collection>"#;
         assert_eq!(report_kind(todo), Report::TasksOnly);
-        assert_eq!(report_kind("<c:calendar-query/>"), Report::Tasks);
+        assert_eq!(
+            report_kind(r#"<calendar-query xmlns="urn:ietf:params:xml:ns:caldav"/>"#),
+            Report::Tasks
+        );
         assert_eq!(report_kind(&event), Report::EventsOnly);
         assert_eq!(report_kind(sync), Report::SyncCollection);
     }
@@ -227,13 +233,26 @@ mod tests {
     fn a_multiget_names_the_resources_it_asks_for() {
         let multiget = r#"<C:calendar-multiget xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:prop><D:getetag/><C:calendar-data/></D:prop><D:href>/dav/calendars/events/a.ics</D:href><D:href>https://host:8444/dav/calendars/events/b.ics</D:href></C:calendar-multiget>"#;
         assert_eq!(
-            multiget_hrefs(multiget),
-            Some(vec![
+            report_kind(multiget),
+            Report::MultiGet(vec![
                 "/dav/calendars/events/a.ics".to_string(),
                 "/dav/calendars/events/b.ics".to_string()
             ])
         );
-        assert_eq!(multiget_hrefs("<c:calendar-query/>"), None);
+    }
+
+    #[test]
+    fn multiget_only_uses_direct_dav_hrefs_and_decodes_xml_once() {
+        let body = r#"<calendar-multiget xmlns="urn:ietf:params:xml:ns:caldav">
+          <prop xmlns="DAV:"><href>/not-a-resource</href></prop>
+          <href xmlns="urn:other">/other</href>
+          <href xmlns="DAV:"> /a&#46;ics </href>
+          <d:href xmlns:d="DAV:" >/b&amp;amp;c.ics</d:href>
+        </calendar-multiget>"#;
+        assert_eq!(
+            report_kind(body),
+            Report::MultiGet(vec!["/a.ics".into(), "/b&amp;c.ics".into()])
+        );
     }
 
     #[test]

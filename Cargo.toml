@@ -2,7 +2,7 @@
 name = "anytype-caldav"
 description = "CalDAV server, iCalendar feed and Web Push reminders over one Anytype space"
 license-file = "LICENSE"
-version = "0.2.8"
+version = "0.2.9"
 edition = "2024"
 
 [dependencies]

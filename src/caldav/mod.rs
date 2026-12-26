@@ -2,7 +2,7 @@
 //!
 //! The request set and the response shapes follow Calino 0.33.4 and the mock
 //! server its end-to-end suite runs against (`e2e/fixtures/vite-caldav-mock.ts`):
-//! requests are classified by path and, for REPORT, by the text of the body;
+//! requests are classified by path and, for REPORT, by the XML elements;
 //! namespace prefixes are the lowercase `d:`, `c:`, `cs:`, `a:` that Calino's
 //! own parsing expects in places.
 //!

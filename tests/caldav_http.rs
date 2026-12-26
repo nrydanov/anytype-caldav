@@ -290,6 +290,78 @@ fn multiget(hrefs: &[&str]) -> String {
     )
 }
 
+/// CoreDAV declares DAV: separately on each href, not on the report root.
+#[tokio::test]
+async fn apple_multiget_returns_each_requested_href_in_order() {
+    let body = r#"<?xml version="1.0" encoding="UTF-8"?>
+<A:calendar-multiget xmlns:A="urn:ietf:params:xml:ns:caldav">
+  <B:prop xmlns:B="DAV:">
+    <B:getetag/>
+    <A:calendar-data/>
+    <C:created-by xmlns:C="http://calendarserver.org/ns/"/>
+    <C:updated-by xmlns:C="http://calendarserver.org/ns/"/>
+  </B:prop>
+  <B:href xmlns:B="DAV:">/dav/calendars/tasks/bafyreibbb.ics</B:href>
+  <B:href xmlns:B="DAV:">/dav/calendars/tasks/gone.ics</B:href>
+  <B:href xmlns:B="DAV:">/dav/calendars/tasks/bafyreiaaa.ics</B:href>
+</A:calendar-multiget>"#;
+    let (status, _, xml) = send(
+        &router(),
+        "REPORT",
+        "/dav/calendars/tasks/",
+        Some("1"),
+        body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::MULTI_STATUS);
+    let doc = roxmltree::Document::parse(&xml).unwrap();
+    let rows: Vec<_> = doc
+        .root_element()
+        .children()
+        .filter(|n| n.is_element())
+        .collect();
+    assert_eq!(rows.len(), 3);
+    for (row, (name, summary)) in rows.iter().zip([
+        ("bafyreibbb", Some("Guitar")),
+        ("gone", None),
+        ("bafyreiaaa", Some("Pay rent")),
+    ]) {
+        let property = |ns, key| {
+            row.descendants()
+                .find(|n| n.has_tag_name((ns, key)))
+                .and_then(|n| n.text())
+        };
+        assert_eq!(
+            property("DAV:", "href").unwrap(),
+            format!("/dav/calendars/tasks/{name}.ics")
+        );
+        let data = property("urn:ietf:params:xml:ns:caldav", "calendar-data");
+        if let Some(summary) = summary {
+            assert_eq!(property("DAV:", "status"), Some("HTTP/1.1 200 OK"));
+            assert!(property("DAV:", "getetag").is_some());
+            assert!(data.unwrap().contains(summary));
+        } else {
+            assert_eq!(property("DAV:", "status"), Some("HTTP/1.1 404 Not Found"));
+            assert!(data.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn invalid_multiget_never_returns_the_full_collection() {
+    let app = router();
+    for xml in [
+        multiget(&[]),
+        multiget(&[""]),
+        multiget(&["<nested/>"]),
+        multiget(&["/x.ics"]).replace("</d:href>", ""),
+    ] {
+        let (code, _, body) = send(&app, "REPORT", "/dav/calendars/tasks/", None, &xml).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert!(body.is_empty());
+    }
+}
+
 #[tokio::test]
 async fn a_multiget_serves_the_tasks_it_names_and_404_for_the_rest() {
     let router = router();
@@ -456,6 +528,21 @@ mod settings {
             .get(header::ETAG)
             .map(|v| v.to_str().unwrap().to_string());
         (response.status(), etag)
+    }
+
+    #[tokio::test]
+    async fn settings_multiget_never_returns_an_unrequested_document() {
+        let (router, _directory) = router_with_documents();
+        put_document(&router, None, "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n").await;
+        let collection = "/dav/calendars/calino-settings/";
+        let missing = format!("{collection}missing.ics");
+        let (status, _, result) =
+            send(&router, "REPORT", collection, None, &multiget(&[&missing])).await;
+        assert_eq!(status, StatusCode::MULTI_STATUS);
+        assert!(result.contains(&missing) && result.contains("404 Not Found"));
+        assert!(!result.contains("calendar-data"));
+        let (_, _, result) = send(&router, "REPORT", collection, None, &multiget(&[PATH])).await;
+        assert!(result.contains(PATH) && result.contains("BEGIN:VCALENDAR"));
     }
 
     #[tokio::test]
@@ -1643,6 +1730,25 @@ mod writes {
         }
 
         // ------------------------------------ events inside the task calendar
+
+        #[tokio::test]
+        async fn multiget_addresses_events_in_separate_and_merged_collections() {
+            for (merged, path) in [
+                (true, "/dav/calendars/tasks/"),
+                (false, "/dav/calendars/events/"),
+            ] {
+                let (router, _) = with_events_in_tasks(merged);
+                let href = format!("{path}bafyreieee.ics");
+                let query = multiget(&[&href])
+                    .replace("<d:href>", r#"<href xmlns="DAV:">"#)
+                    .replace("</d:href>", "</href>");
+                let (status, _, result) = send(&router, "REPORT", path, None, &query).await;
+                assert_eq!(status, StatusCode::MULTI_STATUS);
+                assert_eq!(result.matches("<d:response>").count(), 1);
+                assert!(result.contains(&href) && result.contains("BEGIN:VEVENT"));
+                assert!(!result.contains("BEGIN:VTODO"));
+            }
+        }
 
         #[tokio::test]
         async fn merged_events_share_the_task_calendar_and_leave_their_own() {

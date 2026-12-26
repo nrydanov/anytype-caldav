@@ -8,7 +8,10 @@ use axum::{
 use tracing::{debug, error, info, warn};
 
 use super::paths::resource_name_in;
-use super::xml::{collection_props, multistatus, prop_text, response, status};
+use super::xml::{
+    Report, calendar_report, collection_props, multistatus, prop_text, report_kind, response,
+    status,
+};
 use super::{SETTINGS, header_text, precondition_failed};
 use crate::{feed::etag_for, state::StateStore};
 
@@ -80,23 +83,16 @@ pub(super) fn settings_route(
             }
             multistatus(responses)
         }
-        // Calino filters by UID; every document of this collection is its own,
-        // so the filter needs no reading.
-        ("REPORT", SETTINGS, _) => multistatus(
-            documents(store)
-                .into_iter()
-                .map(|(name, body)| {
-                    response(
-                        &format!("{SETTINGS}{name}.ics"),
-                        &[
-                            prop_text("d:getetag", &etag_for(&body)),
-                            prop_text("d:getcontenttype", "text/calendar"),
-                            prop_text("c:calendar-data", &body),
-                        ],
-                    )
-                })
-                .collect(),
-        ),
+        ("REPORT", SETTINGS, _) => match report_kind(body) {
+            Report::Invalid => status(StatusCode::BAD_REQUEST),
+            Report::SyncCollection => status(StatusCode::FORBIDDEN),
+            kind => calendar_report(
+                &kind,
+                documents(store)
+                    .into_iter()
+                    .map(|(name, ics)| (format!("{SETTINGS}{name}.ics"), etag_for(&ics), ics)),
+            ),
+        },
         ("PROPPATCH", SETTINGS, _) => {
             super::names::patch(store, &format!("{storage}properties"), SETTINGS, body)
         }

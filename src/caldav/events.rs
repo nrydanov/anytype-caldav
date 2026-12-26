@@ -10,8 +10,8 @@ use tracing::{debug, info, warn};
 use super::names::named;
 use super::paths::resource_name_in;
 use super::xml::{
-    Report, collection_props, member_props, multiget_hrefs, multistatus, report_kind,
-    report_responses, response, status,
+    Report, calendar_report, collection_props, member_props, multistatus, report_kind, response,
+    status,
 };
 use super::{EVENTS, header_text, precondition_failed, source_failure};
 use crate::{
@@ -59,6 +59,7 @@ pub(super) async fn events_route(
             Err(err) => source_failure(&err),
         },
         ("REPORT", EVENTS, _) => match report_kind(body) {
+            Report::Invalid => status(StatusCode::BAD_REQUEST),
             Report::SyncCollection => {
                 info!("caldav sync-collection on events requested but not supported");
                 status(StatusCode::FORBIDDEN)
@@ -67,22 +68,23 @@ pub(super) async fn events_route(
                 debug!("caldav calendar-query for tasks in events: none");
                 multistatus(Vec::new())
             }
-            Report::Tasks | Report::EventsOnly => match service.snapshot().await {
-                Ok(snapshot) => {
-                    debug!(
-                        resources = snapshot.objects.len(),
-                        "caldav calendar-query for events"
-                    );
-                    multistatus(report_responses(
-                        multiget_hrefs(body).as_deref(),
-                        snapshot
-                            .objects
-                            .iter()
-                            .map(|(name, resource)| (event_href(name), resource)),
-                    ))
+            kind @ (Report::Tasks | Report::EventsOnly | Report::MultiGet(_)) => {
+                match service.snapshot().await {
+                    Ok(snapshot) => {
+                        debug!(
+                            resources = snapshot.objects.len(),
+                            "caldav calendar-query for events"
+                        );
+                        calendar_report(
+                            &kind,
+                            snapshot.objects.iter().map(|(name, resource)| {
+                                (event_href(name), &resource.etag, &resource.ics)
+                            }),
+                        )
+                    }
+                    Err(err) => source_failure(&err),
                 }
-                Err(err) => source_failure(&err),
-            },
+            }
         },
         ("PROPFIND" | "GET" | "HEAD", _, Some(name)) => {
             let snapshot = match service.snapshot().await {
