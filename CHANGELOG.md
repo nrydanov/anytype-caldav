@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.2.9] - 2026-12-26
+
+### Bug fixes
+
+- *(caldav)* Parse multiget hrefs with inline DAV namespaces
+
 ## [0.2.8] - 2026-12-26
 
 ### Bug fixes
