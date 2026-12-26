@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.2.8] - 2026-12-26
+
+### Bug fixes
+
+- *(caldav)* Store calendar properties from Apple Calendar and Calino
+
 ## [0.2.7] - 2026-11-04
 
 ### Bug fixes
