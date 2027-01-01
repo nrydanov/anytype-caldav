@@ -627,6 +627,7 @@ name = "caldav-gateway"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "base64 0.23.1",
  "calendar-text",
@@ -660,6 +661,7 @@ dependencies = [
 name = "calendar-web-push"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "base64 0.23.1",
  "chrono",
  "openssl",

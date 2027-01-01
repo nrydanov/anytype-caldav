@@ -6,6 +6,7 @@
 //! signature that proves *who is sending*, and payload encryption with keys
 //! the browser generated, which means Apple relays ciphertext it cannot read.
 
+use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use web_push::{
     ContentEncoding, HyperWebPushClient, SubscriptionInfo, VapidSignatureBuilder, WebPushClient,
@@ -89,6 +90,22 @@ pub fn payload(notification: &Notification, app_url: Option<&str>) -> serde_json
     value
 }
 
+/// Delivery to one browser subscription. The caller selects recipients and
+/// decides when to retry; implementations should make a single attempt.
+#[async_trait]
+pub trait PushSender: Send + Sync {
+    /// Stable VAPID public key used to register subscriptions for this sender.
+    fn public_key(&self) -> &str;
+
+    /// Return [`PushError::Rejected`] only for a permanently invalid subscription.
+    async fn push(
+        &self,
+        subscription: &BrowserSubscription,
+        notification: &Notification,
+    ) -> Result<(), PushError>;
+}
+
+/// Default Web Push sender backed by a local VAPID key.
 pub struct WebPushSender {
     vapid_pem: Vec<u8>,
     public_key: String,
@@ -200,6 +217,21 @@ impl WebPushSender {
             }
             other => PushError::Transport(other.to_string()),
         })
+    }
+}
+
+#[async_trait]
+impl PushSender for WebPushSender {
+    fn public_key(&self) -> &str {
+        WebPushSender::public_key(self)
+    }
+
+    async fn push(
+        &self,
+        subscription: &BrowserSubscription,
+        notification: &Notification,
+    ) -> Result<(), PushError> {
+        WebPushSender::push(self, subscription, notification).await
     }
 }
 

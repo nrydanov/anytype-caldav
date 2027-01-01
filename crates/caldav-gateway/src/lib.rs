@@ -9,8 +9,8 @@ mod web;
 
 use anyhow::{Context, Result, ensure};
 use calendar_text::Language;
-pub use calendar_web_push::BrowserSubscription;
-use calendar_web_push::{Notification, PushError, WebPushSender, ensure_vapid_key};
+pub use calendar_web_push::{BrowserSubscription, Notification, PushError, PushSender};
+use calendar_web_push::{WebPushSender, ensure_vapid_key};
 use chrono::Utc;
 pub use dav::discover;
 use db::Db;
@@ -57,7 +57,7 @@ pub struct Gateway {
     db: Mutex<Db>,
     origin: Url,
     tz: chrono_tz::Tz,
-    transport: Option<WebPushSender>,
+    sender: Option<Arc<dyn PushSender>>,
     ready: std::sync::atomic::AtomicBool,
 }
 
@@ -82,21 +82,13 @@ impl Gateway {
 
     /// Dispatch a bounded batch of due deliveries; no CalDAV access. No-op when push is off.
     pub async fn send_due(&self) -> Result<()> {
-        let Some(push) = &self.transport else {
-            return Ok(());
-        };
-        self.dispatch(
-            |sub, n| async move { push.push(&sub, &n).await },
-            || Utc::now().timestamp(),
-        )
-        .await
+        self.dispatch(|| Utc::now().timestamp()).await
     }
 
-    async fn dispatch<F: Future<Output = Result<(), PushError>>>(
-        &self,
-        mut send: impl FnMut(calendar_web_push::BrowserSubscription, Notification) -> F,
-        now: impl Fn() -> i64,
-    ) -> Result<()> {
+    async fn dispatch(&self, now: impl Fn() -> i64) -> Result<()> {
+        let Some(sender) = &self.sender else {
+            return Ok(());
+        };
         let _pass = self.dispatch_guard.lock().await;
         for _ in 0..32 {
             let now = now();
@@ -118,10 +110,10 @@ impl Gateway {
                 title: j.alarm.title.clone(),
                 body,
                 url: None,
-                tag: Some(format!("alarm-{}", j.id)),
                 day: Some(start.date_naive()),
+                tag: Some(format!("alarm-{}", j.id)),
             };
-            match tokio::time::timeout(Duration::from_secs(15), send(j.sub.clone(), n)).await {
+            match tokio::time::timeout(Duration::from_secs(15), sender.push(&j.sub, &n)).await {
                 Ok(Ok(())) => self.db()?.record(&j, true, 0)?,
                 Ok(Err(PushError::Rejected(_))) => self.db()?.forget(&j.sub.endpoint)?,
                 _ => {
@@ -164,6 +156,34 @@ impl GatewayConfig {
 impl Gateway {
     /// Open a single-owner engine. The password is supplied by the caller, never read from the environment.
     pub fn open(c: &GatewayConfig, upstream_password: String) -> Result<Self> {
+        Self::open_inner(c, upstream_password, |db, origin| {
+            ensure!(
+                c.vapid_key.exists() || db.devices()?.is_empty(),
+                "subscriptions already exist: restore the matching VAPID key"
+            );
+            ensure_vapid_key(&c.vapid_key)?;
+            Ok(Arc::new(WebPushSender::load(
+                &c.vapid_key,
+                Some(origin.to_string()),
+            )?))
+        })
+    }
+
+    /// Use the same sender for scheduled reminders and `/push/test` without
+    /// reading or creating a key file. `enable_push = false` still disables both.
+    pub fn open_with_sender(
+        c: &GatewayConfig,
+        upstream_password: String,
+        sender: Arc<dyn PushSender>,
+    ) -> Result<Self> {
+        Self::open_inner(c, upstream_password, |_, _| Ok(sender))
+    }
+
+    fn open_inner(
+        c: &GatewayConfig,
+        upstream_password: String,
+        make_sender: impl FnOnce(&Db, &Url) -> Result<Arc<dyn PushSender>>,
+    ) -> Result<Self> {
         let (dav, tz) = c.source(upstream_password)?;
         let origin: Url = c.public_origin.parse()?;
         ensure!(
@@ -197,15 +217,10 @@ impl Gateway {
         lock.try_lock()
             .context("another gateway already owns this database")?;
         let db = Db::open(&c.state, &scope)?;
-        let transport = if c.enable_push {
-            ensure!(
-                c.vapid_key.exists() || db.devices()?.is_empty(),
-                "subscriptions already exist: restore the matching VAPID key"
-            );
-            ensure_vapid_key(&c.vapid_key)?;
-            let transport = WebPushSender::load(&c.vapid_key, Some(origin.to_string()))?;
-            db.bind_key(transport.public_key())?;
-            Some(transport)
+        let sender = if c.enable_push {
+            let sender = make_sender(&db, &origin)?;
+            db.bind_key(sender.public_key())?;
+            Some(sender)
         } else {
             None
         };
@@ -218,7 +233,7 @@ impl Gateway {
             dispatch_guard: Default::default(),
             origin,
             tz,
-            transport,
+            sender,
             ready: false.into(),
         })
     }
@@ -228,7 +243,7 @@ impl Gateway {
         if !self.ready.load(std::sync::atomic::Ordering::Acquire) {
             return None;
         }
-        self.transport.as_ref().map(WebPushSender::public_key)
+        self.sender.as_deref().map(PushSender::public_key)
     }
 
     /// Caller must authenticate the configured owner before passing a device here.

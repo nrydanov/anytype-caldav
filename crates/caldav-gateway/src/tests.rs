@@ -1,8 +1,34 @@
 use super::*;
 use axum::{Router, body::to_bytes, extract::Request, http::StatusCode, response::IntoResponse};
-use calendar_web_push::{BrowserSubscription, SubscriptionKeys};
+use calendar_web_push::SubscriptionKeys;
 use chrono::{DateTime, Duration as Delta};
 use std::sync::atomic::AtomicBool;
+
+#[derive(Default)]
+struct RecordingSender {
+    attempts: Mutex<Vec<(String, Notification)>>,
+    fail_once: Mutex<Option<String>>,
+}
+
+#[async_trait::async_trait]
+impl PushSender for RecordingSender {
+    fn public_key(&self) -> &str {
+        "test-key"
+    }
+
+    async fn push(&self, sub: &BrowserSubscription, n: &Notification) -> Result<(), PushError> {
+        self.attempts
+            .lock()
+            .unwrap()
+            .push((sub.endpoint.clone(), n.clone()));
+        let mut fail_once = self.fail_once.lock().unwrap();
+        if fail_once.as_ref() == Some(&sub.endpoint) {
+            *fail_once = None;
+            return Err(PushError::Transport("offline".into()));
+        }
+        Ok(())
+    }
+}
 
 fn event(start: &str, more: &str) -> String {
     format!(
@@ -134,7 +160,7 @@ fn app(dir: &std::path::Path, url: Url) -> Gateway {
         sync_guard: Default::default(),
         dispatch_guard: Default::default(),
         tz: chrono_tz::UTC,
-        transport: None,
+        sender: None,
         ready: AtomicBool::new(false),
     }
 }
@@ -194,37 +220,27 @@ async fn sync_then_dispatch_offline_after_move_failure_and_restart() {
     assert!(a.sync_once().await.is_err());
     server.abort();
     drop(a);
-    let a = app(dir.path(), url);
+    let mut a = app(dir.path(), url);
     assert!(Db::open(&dir.path().join("test.db"), "different owner").is_err());
+    let sender = Arc::new(RecordingSender::default());
+    *sender.fail_once.lock().unwrap() = Some(mac.endpoint.clone());
+    a.sender = Some(sender.clone());
+    a.dispatch(|| due).await.unwrap();
+    let first = std::mem::take(&mut *sender.attempts.lock().unwrap());
     let mut sent = Vec::new();
-    a.dispatch(
-        |s, n| {
-            assert_eq!(n.title, "Review");
-            sent.push(s.endpoint.clone());
-            std::future::ready(if s == mac {
-                Err(PushError::Transport("offline".into()))
-            } else {
-                Ok(())
-            })
-        },
-        || due,
-    )
-    .await
-    .unwrap();
+    for (endpoint, notification) in first {
+        assert_eq!(notification.title, "Review");
+        sent.push(endpoint);
+    }
     sent.sort();
     assert_eq!(sent, vec![mac.endpoint.clone(), phone.endpoint]);
-    let mut tries = 0;
-    a.dispatch(
-        |s, _| {
-            assert_eq!(s, mac);
-            tries += 1;
-            std::future::ready(Ok(()))
-        },
-        || due + 60,
-    )
-    .await
-    .unwrap();
-    assert_eq!(tries, 1);
+
+    a.dispatch(|| due + 59).await.unwrap();
+    assert!(sender.attempts.lock().unwrap().is_empty());
+    a.dispatch(|| due + 60).await.unwrap();
+    let retries = sender.attempts.lock().unwrap();
+    assert_eq!(retries.len(), 1);
+    assert_eq!(retries[0].0, mac.endpoint);
     assert!(a.db().unwrap().next(due + 61, 3600).unwrap().is_none());
 }
 
@@ -377,9 +393,8 @@ async fn push_registration_requires_auth_ready_and_honors_mute() {
     use base64::Engine;
     let dir = tempfile::tempdir().unwrap();
     let mut a = app(dir.path(), "https://up.example/work/".parse().unwrap());
-    let key = dir.path().join("vapid.pem");
-    ensure_vapid_key(&key).unwrap();
-    a.transport = Some(WebPushSender::load(&key, None).unwrap());
+    let sender = Arc::new(RecordingSender::default());
+    a.sender = Some(sender.clone());
     let a = Arc::new(a);
     let (origin, _) = serve(a.router("pass").unwrap()).await;
     let client = reqwest::Client::new();
@@ -419,15 +434,14 @@ async fn push_registration_requires_auth_ready_and_honors_mute() {
         404
     );
     a.ready.store(true, std::sync::atomic::Ordering::Release);
-    assert_eq!(
-        client
-            .get(origin.join("push/key").unwrap())
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        200
-    );
+    let key = client
+        .get(origin.join("push/key").unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(key.status(), 200);
+    let key: serde_json::Value = serde_json::from_slice(&key.bytes().await.unwrap()).unwrap();
+    assert_eq!(key["publicKey"], sender.public_key());
     assert_eq!(
         client
             .post(url.clone())
@@ -471,6 +485,18 @@ async fn push_registration_requires_auth_ready_and_honors_mute() {
         a.db().unwrap().next(10, 60).unwrap().unwrap().sub.endpoint,
         endpoint
     );
+
+    let response = client
+        .post(origin.join("push/test").unwrap())
+        .basic_auth("owner", Some("pass"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let attempts = sender.attempts.lock().unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].0, endpoint);
+    assert_eq!(attempts[0].1.tag.as_deref(), Some("test"));
 }
 
 #[test]
@@ -608,16 +634,11 @@ async fn reminder_text_uses_local_days_and_actual_dispatch_time() {
             now.timestamp(),
         )
         .unwrap();
-    let mut sent = Vec::new();
-    g.dispatch(
-        |_, n| {
-            sent.push(n);
-            std::future::ready(Ok(()))
-        },
-        || now.timestamp(),
-    )
-    .await
-    .unwrap();
+    let sender = Arc::new(RecordingSender::default());
+    g.sender = Some(sender.clone());
+    g.dispatch(|| now.timestamp()).await.unwrap();
+    let attempts = sender.attempts.lock().unwrap();
+    let sent: Vec<_> = attempts.iter().map(|(_, n)| n).collect();
     assert_eq!(
         sent.iter().map(|n| n.body.as_str()).collect::<Vec<_>>(),
         [

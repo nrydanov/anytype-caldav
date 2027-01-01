@@ -158,7 +158,7 @@ struct Registration {
 }
 
 async fn push_api(a: &Gateway, path: &str, body: &[u8]) -> Response {
-    let Some(p) = &a.transport else {
+    let Some(sender) = &a.sender else {
         return StatusCode::NOT_FOUND.into_response();
     };
     match path {
@@ -196,13 +196,14 @@ async fn push_api(a: &Gateway, path: &str, body: &[u8]) -> Response {
                 title: "Calendar".into(),
                 body: "Push test".into(),
                 url: None,
-                tag: Some("test".into()),
                 day: None,
+                tag: Some("test".into()),
             };
             let mut delivered = 0;
             for d in &devices {
                 if matches!(
-                    tokio::time::timeout(std::time::Duration::from_secs(10), p.push(d, &n)).await,
+                    tokio::time::timeout(std::time::Duration::from_secs(10), sender.push(d, &n))
+                        .await,
                     Ok(Ok(()))
                 ) {
                     delivered += 1

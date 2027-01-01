@@ -105,6 +105,13 @@ async fn run(config: &GatewayConfig, password: String) -> anyhow::Result<()> {
 `sync_once()` и `send_due()` независимо: ошибка чтения не должна останавливать
 доставку. [Интеграционный тест](tests/embed.rs) показывает работу без HTTP.
 
+Чтобы подменить отправку, реализуйте [`PushSender`](../calendar-web-push/src/lib.rs)
+с `#[async_trait::async_trait]` и передайте `Arc<dyn PushSender>` в
+`Gateway::open_with_sender(config, password, sender)`. Шлюз использует его для
+напоминаний и `/push/test`. Ключ возвращает `sender.public_key()`, файл
+`vapid_key` не читается. Привязка ключа к базе и флаг `enable_push` действуют
+так же, как при `Gateway::open`. [Пример подмены в тестах](src/tests.rs).
+
 Для собственного API используйте `public_key()` и `register_device(&subscription, muted)`.
 Аутентификацию владельца выполняет вызывающее приложение. Для готовых маршрутов
 Calino подключите `Arc::new(gateway).router(password)?` к серверу Axum.
