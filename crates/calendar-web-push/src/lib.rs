@@ -89,7 +89,7 @@ pub fn payload(notification: &Notification, app_url: Option<&str>) -> serde_json
     value
 }
 
-pub struct PushTransport {
+pub struct WebPushSender {
     vapid_pem: Vec<u8>,
     public_key: String,
     app_url: Option<String>,
@@ -136,7 +136,7 @@ pub fn ensure_vapid_key(path: &std::path::Path) -> Result<bool, PushError> {
     Ok(true)
 }
 
-impl PushTransport {
+impl WebPushSender {
     pub fn load(
         private_key_path: &std::path::Path,
         app_url: Option<String>,

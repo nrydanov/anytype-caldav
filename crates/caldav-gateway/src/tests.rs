@@ -379,7 +379,7 @@ async fn push_registration_requires_auth_ready_and_honors_mute() {
     let mut a = app(dir.path(), "https://up.example/work/".parse().unwrap());
     let key = dir.path().join("vapid.pem");
     ensure_vapid_key(&key).unwrap();
-    a.transport = Some(PushTransport::load(&key, None).unwrap());
+    a.transport = Some(WebPushSender::load(&key, None).unwrap());
     let a = Arc::new(a);
     let (origin, _) = serve(a.router("pass").unwrap()).await;
     let client = reqwest::Client::new();

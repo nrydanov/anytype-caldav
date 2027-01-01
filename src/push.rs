@@ -1,7 +1,7 @@
 //! Anytype recipient selection and subscription persistence over Web Push.
 
 use crate::state::{StateError, StateStore};
-use calendar_web_push::PushTransport;
+use calendar_web_push::WebPushSender;
 pub use calendar_web_push::{
     BrowserSubscription, Notification, PushError, SubscriptionKeys, ensure_vapid_key, payload,
 };
@@ -9,7 +9,7 @@ use std::sync::Arc;
 use tracing::{debug, info, warn};
 
 pub struct PushService {
-    transport: PushTransport,
+    transport: WebPushSender,
     state: Arc<StateStore>,
 }
 
@@ -31,7 +31,7 @@ impl PushService {
         app_url: Option<String>,
     ) -> Result<Arc<Self>, PushError> {
         Ok(Arc::new(Self {
-            transport: PushTransport::load(private_key_path, app_url)?,
+            transport: WebPushSender::load(private_key_path, app_url)?,
             state,
         }))
     }

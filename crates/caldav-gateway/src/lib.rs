@@ -10,7 +10,7 @@ mod web;
 use anyhow::{Context, Result, ensure};
 use calendar_text::Language;
 pub use calendar_web_push::BrowserSubscription;
-use calendar_web_push::{Notification, PushError, PushTransport, ensure_vapid_key};
+use calendar_web_push::{Notification, PushError, WebPushSender, ensure_vapid_key};
 use chrono::Utc;
 pub use dav::discover;
 use db::Db;
@@ -57,7 +57,7 @@ pub struct Gateway {
     db: Mutex<Db>,
     origin: Url,
     tz: chrono_tz::Tz,
-    transport: Option<PushTransport>,
+    transport: Option<WebPushSender>,
     ready: std::sync::atomic::AtomicBool,
 }
 
@@ -203,7 +203,7 @@ impl Gateway {
                 "subscriptions already exist: restore the matching VAPID key"
             );
             ensure_vapid_key(&c.vapid_key)?;
-            let transport = PushTransport::load(&c.vapid_key, Some(origin.to_string()))?;
+            let transport = WebPushSender::load(&c.vapid_key, Some(origin.to_string()))?;
             db.bind_key(transport.public_key())?;
             Some(transport)
         } else {
@@ -228,7 +228,7 @@ impl Gateway {
         if !self.ready.load(std::sync::atomic::Ordering::Acquire) {
             return None;
         }
-        self.transport.as_ref().map(PushTransport::public_key)
+        self.transport.as_ref().map(WebPushSender::public_key)
     }
 
     /// Caller must authenticate the configured owner before passing a device here.
