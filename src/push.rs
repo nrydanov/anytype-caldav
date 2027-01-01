@@ -3,13 +3,14 @@
 use crate::state::{StateError, StateStore};
 use calendar_web_push::WebPushSender;
 pub use calendar_web_push::{
-    BrowserSubscription, Notification, PushError, SubscriptionKeys, ensure_vapid_key, payload,
+    BrowserSubscription, Notification, PushError, PushSender, SubscriptionKeys, ensure_vapid_key,
+    payload,
 };
 use std::sync::Arc;
 use tracing::{debug, info, warn};
 
 pub struct PushService {
-    transport: WebPushSender,
+    sender: Arc<dyn PushSender>,
     state: Arc<StateStore>,
 }
 
@@ -30,14 +31,17 @@ impl PushService {
         state: Arc<StateStore>,
         app_url: Option<String>,
     ) -> Result<Arc<Self>, PushError> {
-        Ok(Arc::new(Self {
-            transport: WebPushSender::load(private_key_path, app_url)?,
-            state,
-        }))
+        let sender = WebPushSender::load(private_key_path, app_url)?;
+        Ok(Self::with_sender(state, Arc::new(sender)))
+    }
+
+    /// Keep recipient selection and persistence here, but delegate delivery.
+    pub fn with_sender(state: Arc<StateStore>, sender: Arc<dyn PushSender>) -> Arc<Self> {
+        Arc::new(Self { sender, state })
     }
 
     pub fn public_key(&self) -> &str {
-        self.transport.public_key()
+        self.sender.public_key()
     }
 
     /// Replaces any existing entry for the same endpoint: browsers re-issue a
@@ -103,12 +107,12 @@ impl PushService {
         for subscription in &targets {
             let started = std::time::Instant::now();
             let endpoint = truncate(&subscription.endpoint);
-            match self.transport.push(subscription, notification).await {
+            match self.sender.push(subscription, notification).await {
                 Ok(()) => {
                     delivered += 1;
                     debug!(%endpoint, tag = ?notification.tag, elapsed_ms = started.elapsed().as_millis(), "push delivered");
                 }
-                Err(PushError::Rejected(message)) if message.contains("410") => {
+                Err(PushError::Rejected(message)) => {
                     // The browser dropped this subscription; stop keeping it.
                     warn!(%endpoint, %message, "subscription is gone");
                     gone.push(subscription.endpoint.clone());
@@ -144,9 +148,59 @@ mod tests {
     use super::*;
     use crate::state::StateStore;
 
-    fn test_state() -> Arc<StateStore> {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        Arc::new(StateStore::open(file.path()).unwrap())
+    fn test_state(dir: &tempfile::TempDir) -> Arc<StateStore> {
+        Arc::new(StateStore::open(&dir.path().join("state.sqlite3")).unwrap())
+    }
+
+    #[tokio::test]
+    async fn injected_sender_prunes_only_permanently_rejected_subscriptions() {
+        struct Sender;
+
+        #[async_trait::async_trait]
+        impl PushSender for Sender {
+            fn public_key(&self) -> &str {
+                "test-key"
+            }
+
+            async fn push(
+                &self,
+                sub: &BrowserSubscription,
+                _: &Notification,
+            ) -> Result<(), PushError> {
+                match sub.endpoint.as_str() {
+                    "expired" => Err(PushError::Rejected("gone".into())),
+                    "offline" => Err(PushError::Transport("offline".into())),
+                    "active" => Ok(()),
+                    _ => panic!("unexpected subscription"),
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(&dir);
+        let service = PushService::with_sender(state.clone(), Arc::new(Sender));
+        for endpoint in ["expired", "offline", "active"] {
+            service
+                .store(BrowserSubscription {
+                    endpoint: endpoint.into(),
+                    keys: SubscriptionKeys {
+                        p256dh: "key".into(),
+                        auth: "auth".into(),
+                    },
+                })
+                .unwrap();
+        }
+        let notification = Notification {
+            title: "Test".into(),
+            body: "Message".into(),
+            url: None,
+            tag: None,
+            day: None,
+        };
+        assert_eq!(service.notify_all(&notification).await, (1, 3));
+        let remaining = state.subscriptions().unwrap();
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.iter().all(|s| s.endpoint != "expired"));
     }
 
     #[test]
@@ -194,7 +248,8 @@ mod tests {
             eprintln!("VAPID_TEST_PEM not set; skipping");
             return;
         };
-        let state = test_state();
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(&dir);
         let service =
             PushService::load(std::path::Path::new(&path), state.clone(), None).expect("key loads");
 
@@ -239,7 +294,7 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
-        let service = PushService::load(&path, test_state(), None).unwrap();
+        let service = PushService::load(&path, test_state(&directory), None).unwrap();
         assert!(!service.public_key().is_empty());
 
         assert!(
@@ -251,9 +306,10 @@ mod tests {
 
     #[test]
     fn a_missing_key_file_is_an_actionable_error() {
+        let dir = tempfile::tempdir().unwrap();
         let err = PushService::load(
             std::path::Path::new("/nonexistent/vapid.pem"),
-            test_state(),
+            test_state(&dir),
             None,
         )
         .unwrap_err();
@@ -263,10 +319,10 @@ mod tests {
 
     #[test]
     fn a_non_key_file_is_rejected_rather_than_half_loaded() {
-        let path = std::env::temp_dir().join("not-a-vapid-key.pem");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("not-a-vapid-key.pem");
         std::fs::write(&path, b"hello").expect("write");
-        let err = PushService::load(&path, test_state(), None).unwrap_err();
+        let err = PushService::load(&path, test_state(&dir), None).unwrap_err();
         assert!(matches!(err, PushError::KeyInvalid(_)), "{err:?}");
-        let _ = std::fs::remove_file(&path);
     }
 }
