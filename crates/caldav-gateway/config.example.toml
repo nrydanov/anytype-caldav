@@ -1,0 +1,24 @@
+# Copy outside the repository. Supply CALDAV_UPSTREAM_PASSWORD via the environment.
+
+# CalDAV source: use the collection URL from discover, including the final slash.
+collection = "https://caldav.example.org/calendars/alice/work/"
+upstream_user = "alice@example.org"
+timezone = "Europe/Saratov"
+poll_seconds = 60 # 10–3600
+# Only for a mixed Anytype collection with absolute DISPLAY alarms on tasks.
+anytype_tasks = false
+
+# HTTP: terminate TLS at the reverse proxy. Listen on loopback only.
+listen = "127.0.0.1:18089"
+public_origin = "https://work-calendar.example.org/"
+owner = "alice"
+# false: sign in with owner and CALDAV_GATEWAY_PASSWORD.
+# true: use the CalDAV account for interactive DAV and push registration.
+use_upstream_auth = false
+
+# Keep a separate database per instance. Trusted instances on the same origin
+# can share a pre-provisioned, read-only VAPID key, but not subscriptions.
+state = "/var/lib/caldav-gateway/state.sqlite3"
+vapid_key = "/var/lib/caldav-gateway/vapid.pem"
+# This controls delivery, not DAV write access. Use check for a read-only trial.
+enable_push = false

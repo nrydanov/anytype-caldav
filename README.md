@@ -4,6 +4,9 @@ A small server that puts one [Anytype](https://anytype.io) space on a calendar.
 Tasks and events live in Anytype; any CalDAV client shows and edits them, and
 reminders arrive as Web Push on the phone, including iOS.
 
+Already have a CalDAV server? [caldav-gateway](crates/caldav-gateway/README.md)
+reads an existing calendar and sends Web Push reminders without Anytype.
+
 ```
  Anytype (headless or desktop)
         │  REST API, one space
@@ -167,6 +170,10 @@ WARN property available on type task property=key:due_date id:bafy... name:"Dead
 
 ## Reminders
 
+To [delegate reminders to the gateway](crates/caldav-gateway/DEPLOYMENT.md),
+set `enabled = false` in `[push]` or build without the default `builtin-push`
+feature. The delivery rules below apply to the built-in sender.
+
 Web Push is optional (`push.enabled`). Subscriptions and handled reminders are
 stored in SQLite, so they survive restarts. When `push.private_key_file` does
 not exist, the VAPID key is made there on the first start, readable by its
@@ -211,7 +218,8 @@ the same Basic credentials as CalDAV:
 
 | Path | What |
 |---|---|
-| `src/`, `tests/` | the server; `cargo test` runs everything without a live Anytype |
+| `src/`, `tests/` | the Anytype server and its tests |
+| [`crates/caldav-gateway/`](crates/caldav-gateway/) | standalone reminder service, DAV proxy and Rust library |
 | `deploy/compose/` | Docker Compose kit: headless Anytype, the server, Caddy |
 | `deploy/systemd/` | unit file for a host without Docker |
 | `cliff.toml` | [git-cliff](https://git-cliff.org) config; commits follow Conventional Commits |

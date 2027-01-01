@@ -8,16 +8,16 @@ use anytype_caldav::{
     config::{Config, PropertySelector},
     feed::FeedService,
     http, install,
-    push::PushService,
     render::VTodoRenderer,
-    scheduler::PushScheduler,
     series::{self, AnytypeSeries, SeriesGenerator},
     source::TaskSource,
     state::StateStore,
 };
+#[cfg(feature = "builtin-push")]
+use anytype_caldav::{push::PushService, scheduler::PushScheduler};
 use chrono::Utc;
 use clap::{Parser, Subcommand};
-use tracing::{info, warn};
+use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 /// Environment variable this service reads the Anytype API key from.
@@ -362,6 +362,10 @@ async fn generate_kind(
 }
 
 async fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(not(feature = "builtin-push"))]
+    if config.push.enabled {
+        return Err("push.enabled requires a build with the builtin-push feature".into());
+    }
     // Secrets are deliberately absent from this line.
     info!(
         anytype_url = %config.anytype.url,
@@ -409,6 +413,7 @@ async fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
         None => None,
     };
 
+    #[cfg(feature = "builtin-push")]
     let (push, scheduler) = match (
         config.push.enabled,
         config.push.private_key_file.as_deref(),
@@ -417,7 +422,7 @@ async fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     ) {
         (true, Some(key_path), Some(state_path), Some(durable_state)) => {
             if anytype_caldav::push::ensure_vapid_key(key_path)? {
-                warn!(
+                tracing::warn!(
                     path = %key_path.display(),
                     "made a new VAPID key; back it up together with the state file, \
                      since replacing it cuts off every subscription"
@@ -463,7 +468,11 @@ async fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
         }
         _ => (None, None),
     };
+    #[cfg(feature = "builtin-push")]
     let scheduler_handle = scheduler.map(|scheduler| tokio::spawn(scheduler.run()));
+
+    #[cfg(not(feature = "builtin-push"))]
+    let scheduler_handle: Option<tokio::task::JoinHandle<()>> = None;
 
     let durable_state_for_documents = durable_state.clone();
 
@@ -568,6 +577,7 @@ async fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
             .caldav
             .writable
             .then(|| anytype.clone() as Arc<dyn anytype_caldav::source::TaskWriter>),
+        #[cfg(feature = "builtin-push")]
         push,
     };
 

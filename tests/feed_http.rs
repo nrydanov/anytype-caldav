@@ -150,6 +150,7 @@ fn build_at(
     let state = AppState {
         feed: feed.clone(),
         allowed_origins: Arc::new(origins),
+        #[cfg(feature = "builtin-push")]
         push: None,
         caldav: None,
         writer: None,
