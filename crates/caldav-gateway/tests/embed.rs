@@ -42,7 +42,7 @@ async fn injected_sender_uses_its_own_key_and_respects_the_database_binding() {
     let sender = |name: &str| -> Arc<dyn PushSender> {
         let key = dir.path().join(name);
         ensure_vapid_key(&key).unwrap();
-        Arc::new(WebPushSender::load(&key, None).unwrap())
+        Arc::new(WebPushSender::load(&key).unwrap())
     };
     let open = |cfg: &GatewayConfig, name| {
         Gateway::open_with_sender(cfg, "app-password".into(), sender(name))

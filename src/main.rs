@@ -440,6 +440,7 @@ async fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
                 config.push.late_window,
                 config.server.request_timeout,
             )
+            .with_app_url(config.push.app_url.clone())
             .with_events_in_tasks(config.caldav.events_in_tasks);
             let scheduler = Arc::new(match (config.caldav.events, config.reminders.enabled) {
                 (true, _) => scheduler.with_events(Arc::new(

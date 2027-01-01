@@ -195,8 +195,7 @@ async fn push_api(a: &Gateway, path: &str, body: &[u8]) -> Response {
             let n = Notification {
                 title: "Calendar".into(),
                 body: "Push test".into(),
-                url: None,
-                day: None,
+                url: Some(a.origin.to_string()),
                 tag: Some("test".into()),
             };
             let mut delivered = 0;

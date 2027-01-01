@@ -171,9 +171,8 @@ async fn send_test(state: &AppState, assignees: Option<&[String]>) -> Response {
     let notification = Notification {
         title: "Anytype".to_string(),
         body: state.feed.language().test_notification().to_string(),
-        url: None,
+        url: push.app_url.clone(),
         tag: Some("test".to_string()),
-        day: None,
     };
     let (delivered, attempted) = push.notify(&notification, assignees, &[]).await;
     Json(serde_json::json!({ "delivered": delivered, "subscriptions": attempted })).into_response()

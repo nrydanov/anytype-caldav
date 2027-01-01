@@ -497,6 +497,7 @@ async fn push_registration_requires_auth_ready_and_honors_mute() {
     assert_eq!(attempts.len(), 1);
     assert_eq!(attempts[0].0, endpoint);
     assert_eq!(attempts[0].1.tag.as_deref(), Some("test"));
+    assert_eq!(attempts[0].1.url.as_deref(), Some("https://local.example/"));
 }
 
 #[test]
@@ -650,7 +651,11 @@ async fn reminder_text_uses_local_days_and_actual_dispatch_time() {
             "Дедлайн сегодня",
         ]
     );
-    assert_eq!(sent[2].day, Some(date("2026-12-02T00:00:00Z").date_naive()));
+    assert_eq!(
+        sent[2].url.as_deref(),
+        Some("https://local.example/?date=2026-12-02")
+    );
+    assert_eq!(sent[3].url, sent[2].url);
 }
 
 #[test]

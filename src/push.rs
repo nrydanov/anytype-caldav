@@ -11,6 +11,7 @@ use tracing::{debug, info, warn};
 
 pub struct PushService {
     sender: Arc<dyn PushSender>,
+    pub(crate) app_url: Option<String>,
     state: Arc<StateStore>,
 }
 
@@ -31,13 +32,22 @@ impl PushService {
         state: Arc<StateStore>,
         app_url: Option<String>,
     ) -> Result<Arc<Self>, PushError> {
-        let sender = WebPushSender::load(private_key_path, app_url)?;
-        Ok(Self::with_sender(state, Arc::new(sender)))
+        // Without a calendar app, only the service worker handles Anytype links.
+        let sender = WebPushSender::load(private_key_path)?.with_declarative(app_url.is_some());
+        Ok(Self::with_sender(state, Arc::new(sender), app_url))
     }
 
     /// Keep recipient selection and persistence here, but delegate delivery.
-    pub fn with_sender(state: Arc<StateStore>, sender: Arc<dyn PushSender>) -> Arc<Self> {
-        Arc::new(Self { sender, state })
+    pub fn with_sender(
+        state: Arc<StateStore>,
+        sender: Arc<dyn PushSender>,
+        app_url: Option<String>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            sender,
+            state,
+            app_url,
+        })
     }
 
     pub fn public_key(&self) -> &str {
@@ -178,7 +188,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let state = test_state(&dir);
-        let service = PushService::with_sender(state.clone(), Arc::new(Sender));
+        let service = PushService::with_sender(state.clone(), Arc::new(Sender), None);
         for endpoint in ["expired", "offline", "active"] {
             service
                 .store(BrowserSubscription {
@@ -195,7 +205,6 @@ mod tests {
             body: "Message".into(),
             url: None,
             tag: None,
-            day: None,
         };
         assert_eq!(service.notify_all(&notification).await, (1, 3));
         let remaining = state.subscriptions().unwrap();

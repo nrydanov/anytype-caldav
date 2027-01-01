@@ -84,6 +84,7 @@ pub struct PushScheduler {
     source: Arc<dyn TaskSource>,
     state: Arc<StateStore>,
     sink: Arc<dyn NotificationSink>,
+    app_url: Option<String>,
     calendar: CalendarConfig,
     reminders: RemindersConfig,
     poll_interval: Duration,
@@ -111,6 +112,7 @@ impl PushScheduler {
             source,
             state,
             sink,
+            app_url: None,
             calendar,
             reminders,
             poll_interval,
@@ -120,6 +122,12 @@ impl PushScheduler {
             events_in_tasks: false,
             passes: AtomicU64::new(0),
         }
+    }
+
+    /// Open the reminder's local calendar day instead of the Anytype object.
+    pub fn with_app_url(mut self, app_url: Option<String>) -> Self {
+        self.app_url = app_url;
+        self
     }
 
     /// Also remind of event starts. Only the leads set on an event count: an
@@ -339,7 +347,8 @@ impl PushScheduler {
                 }
 
                 report.attempted += 1;
-                let notification = notification_for(task, moment, now, &self.calendar);
+                let notification =
+                    notification_for(task, moment, now, &self.calendar, self.app_url.as_deref());
                 debug!(
                     object_id = %task.object_id,
                     title = %notification.title,
@@ -448,16 +457,23 @@ fn notification_for(
     moment: ReminderMoment,
     now: DateTime<Utc>,
     calendar: &CalendarConfig,
+    app_url: Option<&str>,
 ) -> Notification {
+    let url = match app_url {
+        Some(app_url) => {
+            let day = match moment.value {
+                CalendarValue::AllDay(day) => day,
+                CalendarValue::Instant(at) => at.with_timezone(&calendar.timezone).date_naive(),
+            };
+            Some(format!("{app_url}?date={day}"))
+        }
+        None => task.object_url.clone(),
+    };
     Notification {
         title: task.name.clone(),
         body: describe(moment, now, calendar.timezone, calendar.language),
-        url: task.object_url.clone(),
+        url,
         tag: Some(task.object_id.clone()),
-        day: Some(match moment.value {
-            CalendarValue::AllDay(day) => day,
-            CalendarValue::Instant(at) => at.with_timezone(&calendar.timezone).date_naive(),
-        }),
     }
 }
 
@@ -774,12 +790,17 @@ mod tests {
         weekly.rrule = Some("FREQ=WEEKLY".into());
 
         let (scheduler, sink, _, _directory) = build_scheduler(vec![SourceStep::Tasks(Vec::new())]);
-        let scheduler = scheduler.with_events(Arc::new(Events(vec![weekly.clone()])));
+        let scheduler = scheduler
+            .with_app_url(Some("https://calendar.example/".into()))
+            .with_events(Arc::new(Events(vec![weekly.clone()])));
         scheduler.check_at(now).await.unwrap();
         let sent = sink.notifications();
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert!(sent[0].body.contains("10:00"), "{}", sent[0].body);
-        assert_eq!(sent[0].day, chrono::NaiveDate::from_ymd_opt(2026, 8, 30));
+        assert_eq!(
+            sent[0].url.as_deref(),
+            Some("https://calendar.example/?date=2026-08-30")
+        );
 
         let mut excluded = weekly.clone();
         excluded.exdates = vec![AnytypeDate::parse("2026-08-30T06:00:00Z").unwrap()];

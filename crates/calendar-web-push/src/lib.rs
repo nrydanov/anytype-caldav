@@ -50,42 +50,31 @@ pub struct SubscriptionKeys {
     pub auth: String,
 }
 
-/// What a notification carries. The PoC service worker reads the flat
-/// fields; Safari reads the declarative envelope added by [`payload`].
+/// A notification ready for delivery. The caller chooses the click destination.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Notification {
     pub title: String,
     pub body: String,
-    /// Opened when the notification is tapped.
     pub url: Option<String>,
-    /// Collapses repeats for the same task rather than stacking them.
+    /// Notifications with the same tag replace one another.
     pub tag: Option<String>,
-    /// The day the reminder is about, for opening that day in the calendar.
-    #[serde(skip)]
-    pub day: Option<chrono::NaiveDate>,
 }
 
-/// The JSON sent to the browser. With an `app_url` it also carries the
-/// Declarative Web Push envelope (`web_push: 8030`, WebKit, iOS 18.4): Safari
-/// shows `notification` itself, with no service worker, and opens `navigate`
-/// on tap. The flat fields stay for the PoC page's service worker.
-pub fn payload(notification: &Notification, app_url: Option<&str>) -> serde_json::Value {
+/// Keep the flat fields for service workers. Declarative Web Push additionally
+/// requires a navigation URL, which the browser opens when the user taps.
+pub fn payload(notification: &Notification, declarative: bool) -> serde_json::Value {
     let mut value = serde_json::to_value(notification).expect("plain struct");
-    if let Some(app_url) = app_url {
-        let navigate = match notification.day {
-            Some(day) => format!("{app_url}?date={}", day.format("%Y-%m-%d")),
-            None => app_url.to_string(),
-        };
-        let mut declarative = serde_json::json!({
+    if declarative && let Some(navigate) = &notification.url {
+        let mut envelope = serde_json::json!({
             "title": notification.title,
             "body": notification.body,
             "navigate": navigate,
         });
         if let Some(tag) = &notification.tag {
-            declarative["tag"] = serde_json::json!(tag);
+            envelope["tag"] = serde_json::json!(tag);
         }
         value["web_push"] = serde_json::json!(8030);
-        value["notification"] = declarative;
+        value["notification"] = envelope;
     }
     value
 }
@@ -109,7 +98,7 @@ pub trait PushSender: Send + Sync {
 pub struct WebPushSender {
     vapid_pem: Vec<u8>,
     public_key: String,
-    app_url: Option<String>,
+    declarative: bool,
     client: HyperWebPushClient,
 }
 
@@ -154,10 +143,7 @@ pub fn ensure_vapid_key(path: &std::path::Path) -> Result<bool, PushError> {
 }
 
 impl WebPushSender {
-    pub fn load(
-        private_key_path: &std::path::Path,
-        app_url: Option<String>,
-    ) -> Result<Self, PushError> {
+    pub fn load(private_key_path: &std::path::Path) -> Result<Self, PushError> {
         let vapid_pem = std::fs::read(private_key_path).map_err(|source| PushError::KeyRead {
             path: private_key_path.display().to_string(),
             source,
@@ -173,9 +159,15 @@ impl WebPushSender {
         Ok(Self {
             vapid_pem,
             public_key,
-            app_url,
+            declarative: true,
             client: HyperWebPushClient::new(),
         })
+    }
+
+    /// Disable the declarative envelope for clients that handle links themselves.
+    pub fn with_declarative(mut self, enabled: bool) -> Self {
+        self.declarative = enabled;
+        self
     }
 
     pub fn public_key(&self) -> &str {
@@ -199,7 +191,7 @@ impl WebPushSender {
             .build()
             .map_err(|err| PushError::Build(err.to_string()))?;
 
-        let payload = serde_json::to_vec(&payload(notification, self.app_url.as_deref()))
+        let payload = serde_json::to_vec(&payload(notification, self.declarative))
             .map_err(|err| PushError::Build(err.to_string()))?;
 
         let mut builder = WebPushMessageBuilder::new(&info);
@@ -244,47 +236,43 @@ fn base64_url(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
-    fn reminder() -> Notification {
+    fn message() -> Notification {
         Notification {
-            title: "Семинар".into(),
-            body: "Начало через 15 минут — сегодня в 10:00".into(),
-            url: Some("https://object.any.coop/obj".into()),
-            tag: Some("obj".into()),
-            day: chrono::NaiveDate::from_ymd_opt(2026, 9, 20),
+            title: "New message".into(),
+            body: "Hello".into(),
+            url: Some("https://example.org/inbox?item=42#reply".into()),
+            tag: Some("message-42".into()),
         }
     }
 
     #[test]
-    fn without_an_app_url_the_payload_stays_flat() {
-        let value = payload(&reminder(), None);
-        assert_eq!(value["title"], "Семинар");
-        assert_eq!(value["url"], "https://object.any.coop/obj");
-        assert!(value.get("web_push").is_none(), "{value}");
-        assert!(value.get("day").is_none(), "{value}");
+    fn flat_payload_preserves_the_callers_link() {
+        let n = message();
+        assert_eq!(payload(&n, false), serde_json::to_value(&n).unwrap());
     }
 
     #[test]
-    fn with_an_app_url_the_payload_is_also_declarative() {
-        let value = payload(&reminder(), Some("https://calendar.example/"));
+    fn declarative_payload_uses_the_same_link_as_the_service_worker() {
+        let mut n = message();
+        let value = payload(&n, true);
         assert_eq!(value["web_push"], 8030);
-        assert_eq!(value["notification"]["title"], "Семинар");
+        assert_eq!(value["notification"]["title"], n.title);
         assert_eq!(value["notification"]["body"], value["body"]);
+        assert_eq!(value["notification"]["tag"], "message-42");
         assert_eq!(
             value["notification"]["navigate"],
-            "https://calendar.example/?date=2026-09-20"
+            "https://example.org/inbox?item=42#reply"
         );
-        assert_eq!(value["notification"]["tag"], "obj");
-        // The PoC worker keeps reading the flat fields.
-        assert_eq!(value["tag"], "obj");
+        assert_eq!(value["notification"]["navigate"], value["url"]);
 
-        let mut test = reminder();
-        test.day = None;
-        test.tag = None;
-        let value = payload(&test, Some("https://calendar.example/"));
-        assert_eq!(
-            value["notification"]["navigate"],
-            "https://calendar.example/"
-        );
-        assert!(value["notification"].get("tag").is_none(), "{value}");
+        n.tag = None;
+        assert!(payload(&n, true)["notification"].get("tag").is_none());
+    }
+
+    #[test]
+    fn no_declarative_envelope_without_a_destination() {
+        let mut n = message();
+        n.url = None;
+        assert_eq!(payload(&n, true), payload(&n, false));
     }
 }

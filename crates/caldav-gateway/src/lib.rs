@@ -109,8 +109,7 @@ impl Gateway {
             let n = Notification {
                 title: j.alarm.title.clone(),
                 body,
-                url: None,
-                day: Some(start.date_naive()),
+                url: Some(format!("{}?date={}", self.origin, start.date_naive())),
                 tag: Some(format!("alarm-{}", j.id)),
             };
             match tokio::time::timeout(Duration::from_secs(15), sender.push(&j.sub, &n)).await {
@@ -156,16 +155,13 @@ impl GatewayConfig {
 impl Gateway {
     /// Open a single-owner engine. The password is supplied by the caller, never read from the environment.
     pub fn open(c: &GatewayConfig, upstream_password: String) -> Result<Self> {
-        Self::open_inner(c, upstream_password, |db, origin| {
+        Self::open_inner(c, upstream_password, |db| {
             ensure!(
                 c.vapid_key.exists() || db.devices()?.is_empty(),
                 "subscriptions already exist: restore the matching VAPID key"
             );
             ensure_vapid_key(&c.vapid_key)?;
-            Ok(Arc::new(WebPushSender::load(
-                &c.vapid_key,
-                Some(origin.to_string()),
-            )?))
+            Ok(Arc::new(WebPushSender::load(&c.vapid_key)?))
         })
     }
 
@@ -176,13 +172,13 @@ impl Gateway {
         upstream_password: String,
         sender: Arc<dyn PushSender>,
     ) -> Result<Self> {
-        Self::open_inner(c, upstream_password, |_, _| Ok(sender))
+        Self::open_inner(c, upstream_password, |_| Ok(sender))
     }
 
     fn open_inner(
         c: &GatewayConfig,
         upstream_password: String,
-        make_sender: impl FnOnce(&Db, &Url) -> Result<Arc<dyn PushSender>>,
+        make_sender: impl FnOnce(&Db) -> Result<Arc<dyn PushSender>>,
     ) -> Result<Self> {
         let (dav, tz) = c.source(upstream_password)?;
         let origin: Url = c.public_origin.parse()?;
@@ -218,7 +214,7 @@ impl Gateway {
             .context("another gateway already owns this database")?;
         let db = Db::open(&c.state, &scope)?;
         let sender = if c.enable_push {
-            let sender = make_sender(&db, &origin)?;
+            let sender = make_sender(&db)?;
             db.bind_key(sender.public_key())?;
             Some(sender)
         } else {
