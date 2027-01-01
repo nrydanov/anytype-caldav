@@ -1,3 +1,5 @@
+//! Read a single CalDAV collection and translate resource URLs for the proxy.
+
 use crate::{
     db::{Checkpoint, Resource, Snapshot},
     schedule,
@@ -8,10 +10,18 @@ use chrono_tz::Tz;
 use reqwest::{Client, Url};
 use roxmltree::{Document, Node};
 use std::time::Duration;
+
 pub const DAV: &str = "DAV:";
 pub const CAL: &str = "urn:ietf:params:xml:ns:caldav";
 pub const LOCAL: &str = "/dav/calendars/work/";
-const QUERY: &str = r#"<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:getetag/><c:calendar-data/></d:prop><c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT"/></c:comp-filter></c:filter></c:calendar-query>"#;
+
+const QUERY: &str = "<c:calendar-query xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\">\
+    <d:prop><d:getetag/><c:calendar-data/></d:prop>\
+    <c:filter>\
+        <c:comp-filter name=\"VCALENDAR\"><c:comp-filter name=\"VEVENT\"/></c:comp-filter>\
+    </c:filter>\
+</c:calendar-query>";
+
 pub struct Dav {
     pub collection: Url,
     pub anytype_tasks: bool,
@@ -19,6 +29,7 @@ pub struct Dav {
     user: String,
     pass: String,
 }
+
 impl Dav {
     pub fn new(
         collection: Url,
@@ -54,9 +65,11 @@ impl Dav {
             client: client.build()?,
         })
     }
+
     pub fn request(&self, method: reqwest::Method, url: Url) -> Result<reqwest::RequestBuilder> {
         self.request_as(method, url, None)
     }
+
     pub fn request_as(
         &self,
         method: reqwest::Method,
@@ -70,13 +83,30 @@ impl Dav {
             None => request.basic_auth(&self.user, Some(&self.pass)),
         })
     }
+
     pub fn account(&self) -> &str {
         &self.user
     }
+
     /// Synthetic DAV discovery and private push routes do not themselves hit CalDAV.
     /// Ask the upstream root for an authenticated principal; never follow a redirect.
     pub async fn verify_principal(&self, auth: &reqwest::header::HeaderValue) -> Result<bool> {
-        let response=self.client.request(reqwest::Method::from_bytes(b"PROPFIND")?,self.collection.join("/")?).header(reqwest::header::AUTHORIZATION,auth.clone()).header("Depth","0").header("Content-Type","application/xml").body(r#"<d:propfind xmlns:d="DAV:"><d:prop><d:current-user-principal/></d:prop></d:propfind>"#).send().await?;
+        let response = self
+            .client
+            .request(
+                reqwest::Method::from_bytes(b"PROPFIND")?,
+                self.collection.join("/")?,
+            )
+            .header(reqwest::header::AUTHORIZATION, auth.clone())
+            .header("Depth", "0")
+            .header("Content-Type", "application/xml")
+            .body(
+                "<d:propfind xmlns:d=\"DAV:\">\
+                    <d:prop><d:current-user-principal/></d:prop>\
+                </d:propfind>",
+            )
+            .send()
+            .await?;
         if matches!(response.status().as_u16(), 401 | 403) {
             return Ok(false);
         }
@@ -104,6 +134,7 @@ impl Dav {
                         .is_some_and(|s| !s.trim().is_empty())
             }))
     }
+
     pub fn suffix<'a>(&self, url: &'a Url) -> Result<&'a str> {
         ensure!(
             url.origin() == self.collection.origin()
@@ -118,6 +149,7 @@ impl Dav {
         valid_suffix(suffix)?;
         Ok(suffix)
     }
+
     async fn report(&self, body: String) -> Result<reqwest::Response> {
         self.request(
             reqwest::Method::from_bytes(b"REPORT")?,
@@ -130,6 +162,7 @@ impl Dav {
         .await
         .map_err(Into::into)
     }
+
     pub async fn read(
         &self,
         tz: Tz,
@@ -147,7 +180,11 @@ impl Dav {
                 checkpoint.token.as_deref()
             };
             let body = format!(
-                r#"<d:sync-collection xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:sync-token>{}</d:sync-token><d:sync-level>1</d:sync-level><d:prop><d:getetag/><c:calendar-data/></d:prop></d:sync-collection>"#,
+                "<d:sync-collection xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\">\
+                    <d:sync-token>{}</d:sync-token>\
+                    <d:sync-level>1</d:sync-level>\
+                    <d:prop><d:getetag/><c:calendar-data/></d:prop>\
+                </d:sync-collection>",
                 escape(previous.unwrap_or_default())
             );
             let res = self.report(body).await?;
@@ -186,6 +223,7 @@ impl Dav {
         let bytes = limited_body(res).await?;
         self.parse_snapshot(std::str::from_utf8(&bytes)?, tz, now, true, false)
     }
+
     fn parse_snapshot(
         &self,
         xml: &str,
@@ -275,6 +313,7 @@ impl Dav {
         })
     }
 }
+
 pub fn valid_suffix(s: &str) -> Result<()> {
     let low = s.to_ascii_lowercase();
     ensure!(
@@ -287,6 +326,7 @@ pub fn valid_suffix(s: &str) -> Result<()> {
     );
     Ok(())
 }
+
 pub async fn limited_body(mut res: reqwest::Response) -> Result<Vec<u8>> {
     const MAX: usize = 16 * 1024 * 1024;
     let mut bytes = Vec::new();
@@ -299,14 +339,17 @@ pub async fn limited_body(mut res: reqwest::Response) -> Result<Vec<u8>> {
     }
     Ok(bytes)
 }
+
 fn child<'a, 'i>(n: Node<'a, 'i>, ns: &str, name: &str) -> Option<Node<'a, 'i>> {
     n.children().find(|c| c.has_tag_name((ns, name)))
 }
+
 pub fn escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }
+
 /// Change DAV href text only; calendar-data, ETags and XML namespaces stay intact.
 pub fn rewrite(xml: &str, mut map: impl FnMut(&str) -> Result<String>) -> Result<String> {
     let doc = Document::parse(xml)?;

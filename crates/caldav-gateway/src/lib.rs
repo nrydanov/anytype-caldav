@@ -1,10 +1,12 @@
 //! One personal gateway, one database, two independent background tasks.
+
 mod dav;
 mod db;
 mod schedule;
 #[cfg(test)]
 mod tests;
 mod web;
+
 use anyhow::{Context, Result, ensure};
 use calendar_text::Language;
 pub use calendar_web_push::BrowserSubscription;
@@ -14,16 +16,17 @@ pub use dav::discover;
 use db::Db;
 pub use reqwest::Url;
 use serde::Deserialize;
-
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
 
+/// One calendar and its local state. Passwords are supplied separately.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GatewayConfig {
+    /// HTTPS collection URL, including the trailing slash.
     pub collection: String,
     pub upstream_user: String,
     /// Optional direct route to this collection host; hostname and TLS checks are unchanged.
@@ -32,13 +35,17 @@ pub struct GatewayConfig {
     #[serde(default)]
     pub anytype_tasks: bool,
     pub owner: String,
+    /// Public HTTPS origin of the client, without a path.
     pub public_origin: String,
+    /// IANA time zone for floating times, dates and notification text.
     pub timezone: String,
+    /// SQLite file, exclusive to this owner, account, collection and origin.
     pub state: PathBuf,
     pub vapid_key: PathBuf,
     #[serde(default)]
     pub enable_push: bool,
 }
+
 /// Personal reminder engine. Opening it does not spawn tasks or bind a port.
 pub struct Gateway {
     // Held until the last reference to the engine is dropped.
@@ -53,12 +60,14 @@ pub struct Gateway {
     transport: Option<PushTransport>,
     ready: std::sync::atomic::AtomicBool,
 }
+
 impl Gateway {
     fn db(&self) -> Result<MutexGuard<'_, Db>> {
         self.db
             .lock()
             .map_err(|_| anyhow::anyhow!("database lock poisoned"))
     }
+
     /// Apply one complete upstream pass. Returns the number of alarms in changed resources.
     pub async fn sync_once(&self) -> Result<usize> {
         let _pass = self.sync_guard.lock().await;
@@ -70,6 +79,7 @@ impl Gateway {
         self.ready.store(true, std::sync::atomic::Ordering::Release);
         Ok(count)
     }
+
     /// Dispatch a bounded batch of due deliveries; no CalDAV access. No-op when push is off.
     pub async fn send_due(&self) -> Result<()> {
         let Some(push) = &self.transport else {
@@ -81,6 +91,7 @@ impl Gateway {
         )
         .await
     }
+
     async fn dispatch<F: Future<Output = Result<(), PushError>>>(
         &self,
         mut send: impl FnMut(calendar_web_push::BrowserSubscription, Notification) -> F,
@@ -138,6 +149,7 @@ impl GatewayConfig {
                 .map_err(|_| anyhow::anyhow!("invalid time zone"))?,
         ))
     }
+
     /// Read-only preflight: returns resource and alarm counts without opening local state.
     pub async fn check(&self, password: String) -> Result<(usize, usize)> {
         let (dav, tz) = self.source(password)?;
@@ -148,6 +160,7 @@ impl GatewayConfig {
         ))
     }
 }
+
 impl Gateway {
     /// Open a single-owner engine. The password is supplied by the caller, never read from the environment.
     pub fn open(c: &GatewayConfig, upstream_password: String) -> Result<Self> {
@@ -209,6 +222,7 @@ impl Gateway {
             ready: false.into(),
         })
     }
+
     /// Public key for subscribing in this installation; only advertised after the first successful sync.
     pub fn public_key(&self) -> Option<&str> {
         if !self.ready.load(std::sync::atomic::Ordering::Acquire) {
@@ -216,21 +230,25 @@ impl Gateway {
         }
         self.transport.as_ref().map(PushTransport::public_key)
     }
+
     /// Caller must authenticate the configured owner before passing a device here.
     pub fn register_device(&self, sub: &BrowserSubscription, muted: bool) -> Result<()> {
         ensure!(self.public_key().is_some(), "push not ready");
         ensure!(web::valid_device(sub), "invalid push subscription");
         self.db()?.register(sub, muted)
     }
+
     /// Optional HTTP adapter for Calino. Does not start a listener.
     pub fn router(self: &Arc<Self>, password: &str) -> Result<axum::Router> {
         ensure!(!password.is_empty(), "empty gateway password");
         Ok(web::router(self.clone(), password))
     }
+
     /// Same single-owner gateway, but interactive authentication is delegated to the upstream.
     pub fn upstream_auth_router(self: &Arc<Self>) -> axum::Router {
         web::upstream_router(self.clone())
     }
+
     /// Optional polling driver. Drop the future to stop both loops, or call the individual methods instead.
     pub async fn run(&self, poll: Duration) -> Result<()> {
         ensure!(

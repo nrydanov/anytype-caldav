@@ -1,4 +1,5 @@
 //! One configured owner and collection per database. Never merge two scopes.
+
 use crate::schedule::Alarm;
 use anyhow::{Result, ensure};
 use calendar_text::ReminderAnchor;
@@ -11,33 +12,71 @@ pub struct Resource {
     pub etag: String,
     pub alarms: Vec<Alarm>,
 }
+
 pub struct Snapshot {
     pub full: bool,
     pub token: Option<String>,
     pub updates: Vec<Resource>,
     pub removed: Vec<String>,
 }
+
 #[derive(Default)]
 pub struct Checkpoint {
     pub token: Option<String>,
     pub full_at: Option<i64>,
 }
+
 pub struct Job {
     pub id: i64,
     pub alarm: Alarm,
     pub sub: BrowserSubscription,
 }
+
 pub struct Db(Connection);
+
 impl Db {
     pub fn open(path: &Path, scope: &str) -> Result<Self> {
         let mut conn = Connection::open(path)?;
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
-CREATE TABLE IF NOT EXISTS config(scope TEXT PRIMARY KEY, synced INTEGER, token TEXT, full_at INTEGER, vapid_public TEXT);
-CREATE TABLE IF NOT EXISTS resources(href TEXT PRIMARY KEY, etag TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS alarms(id INTEGER PRIMARY KEY AUTOINCREMENT, href TEXT NOT NULL REFERENCES resources ON DELETE CASCADE, uid TEXT NOT NULL, occurrence INTEGER NOT NULL, fire INTEGER NOT NULL, start INTEGER NOT NULL, title TEXT NOT NULL, seen INTEGER NOT NULL, UNIQUE(href,uid,occurrence,fire));
-CREATE INDEX IF NOT EXISTS due ON alarms(fire);
-CREATE TABLE IF NOT EXISTS devices(endpoint TEXT PRIMARY KEY, data TEXT NOT NULL, muted INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS attempts(alarm INTEGER NOT NULL REFERENCES alarms ON DELETE CASCADE, endpoint TEXT NOT NULL REFERENCES devices ON DELETE CASCADE, done INTEGER NOT NULL, retry INTEGER NOT NULL, PRIMARY KEY(alarm,endpoint));")?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA foreign_keys=ON;
+
+             CREATE TABLE IF NOT EXISTS config(
+                 scope TEXT PRIMARY KEY,
+                 synced INTEGER,
+                 token TEXT,
+                 full_at INTEGER,
+                 vapid_public TEXT
+             );
+             CREATE TABLE IF NOT EXISTS resources(
+                 href TEXT PRIMARY KEY,
+                 etag TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS alarms(
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 href TEXT NOT NULL REFERENCES resources ON DELETE CASCADE,
+                 uid TEXT NOT NULL,
+                 occurrence INTEGER NOT NULL,
+                 fire INTEGER NOT NULL,
+                 start INTEGER NOT NULL,
+                 title TEXT NOT NULL,
+                 seen INTEGER NOT NULL,
+                 UNIQUE(href, uid, occurrence, fire)
+             );
+             CREATE INDEX IF NOT EXISTS due ON alarms(fire);
+             CREATE TABLE IF NOT EXISTS devices(
+                 endpoint TEXT PRIMARY KEY,
+                 data TEXT NOT NULL,
+                 muted INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS attempts(
+                 alarm INTEGER NOT NULL REFERENCES alarms ON DELETE CASCADE,
+                 endpoint TEXT NOT NULL REFERENCES devices ON DELETE CASCADE,
+                 done INTEGER NOT NULL,
+                 retry INTEGER NOT NULL,
+                 PRIMARY KEY(alarm, endpoint)
+             );",
+        )?;
         let old: Option<String> = conn
             .query_row("SELECT scope FROM config", [], |r| r.get(0))
             .optional()?;
@@ -62,6 +101,7 @@ CREATE TABLE IF NOT EXISTS attempts(alarm INTEGER NOT NULL REFERENCES alarms ON 
         }
         Ok(Self(conn))
     }
+
     pub fn bind_key(&self, key: &str) -> Result<()> {
         ensure!(
             self.0.execute(
@@ -72,12 +112,25 @@ CREATE TABLE IF NOT EXISTS attempts(alarm INTEGER NOT NULL REFERENCES alarms ON 
         );
         Ok(())
     }
+
     pub fn status(&self, now: i64) -> Result<serde_json::Value> {
-        let (synced,devices,upcoming,retries):(Option<i64>,u32,u32,u32)=self.0.query_row("SELECT synced,(SELECT count(*) FROM devices),(SELECT count(*) FROM alarms WHERE fire>=?),(SELECT count(*) FROM attempts WHERE done=0) FROM config",[now],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
-        Ok(
-            serde_json::json!({"last_sync_unix":synced,"subscriptions":devices,"upcoming_reminders":upcoming,"pending_retries":retries}),
-        )
+        let (synced, devices, upcoming, retries): (Option<i64>, u32, u32, u32) = self.0.query_row(
+            "SELECT synced,
+                    (SELECT count(*) FROM devices),
+                    (SELECT count(*) FROM alarms WHERE fire >= ?),
+                    (SELECT count(*) FROM attempts WHERE done = 0)
+             FROM config",
+            [now],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        Ok(serde_json::json!({
+            "last_sync_unix": synced,
+            "subscriptions": devices,
+            "upcoming_reminders": upcoming,
+            "pending_retries": retries,
+        }))
     }
+
     pub fn checkpoint(&self) -> Result<Checkpoint> {
         Ok(self
             .0
@@ -88,6 +141,9 @@ CREATE TABLE IF NOT EXISTS attempts(alarm INTEGER NOT NULL REFERENCES alarms ON 
                 })
             })?)
     }
+
+    /// Commit the schedule and sync token together. Only a full snapshot can
+    /// invalidate alarms for resources that were absent from the response.
     pub fn apply(&mut self, snapshot: &Snapshot, now: i64) -> Result<()> {
         let tx = self.0.transaction()?;
         tx.execute_batch(
@@ -104,7 +160,11 @@ CREATE TABLE IF NOT EXISTS attempts(alarm INTEGER NOT NULL REFERENCES alarms ON 
                 tx.execute("UPDATE alarms SET seen=0 WHERE href=?", [&r.href])?;
             }
             tx.execute("INSERT INTO present VALUES(?)", [&r.href])?;
-            tx.execute("INSERT INTO resources VALUES(?,?) ON CONFLICT(href) DO UPDATE SET etag=excluded.etag",params![r.href,r.etag])?;
+            tx.execute(
+                "INSERT INTO resources VALUES(?, ?)
+                 ON CONFLICT(href) DO UPDATE SET etag = excluded.etag",
+                params![r.href, r.etag],
+            )?;
             for a in &r.alarms {
                 let anchor = match a.anchor {
                     ReminderAnchor::Start => "start",
@@ -112,10 +172,14 @@ CREATE TABLE IF NOT EXISTS attempts(alarm INTEGER NOT NULL REFERENCES alarms ON 
                     ReminderAnchor::Scheduled => "scheduled",
                 };
                 tx.execute(
-                    "INSERT INTO alarms(href,uid,occurrence,fire,start,title,anchor,all_day,seen)
-                     VALUES(?,?,?,?,?,?,?,?,1) ON CONFLICT(href,uid,occurrence,fire) DO UPDATE SET
-                     start=excluded.start,title=excluded.title,anchor=excluded.anchor,
-                     all_day=excluded.all_day,seen=1",
+                    "INSERT INTO alarms(href, uid, occurrence, fire, start, title, anchor, all_day, seen)
+                     VALUES(?, ?, ?, ?, ?, ?, ?, ?, 1)
+                     ON CONFLICT(href, uid, occurrence, fire) DO UPDATE SET
+                         start = excluded.start,
+                         title = excluded.title,
+                         anchor = excluded.anchor,
+                         all_day = excluded.all_day,
+                         seen = 1",
                     params![
                         r.href,
                         a.uid,
@@ -143,23 +207,43 @@ CREATE TABLE IF NOT EXISTS attempts(alarm INTEGER NOT NULL REFERENCES alarms ON 
         tx.commit()?;
         Ok(())
     }
+
     pub fn register(&self, sub: &BrowserSubscription, muted: bool) -> Result<()> {
-        self.0.execute("INSERT INTO devices VALUES(?,?,?) ON CONFLICT(endpoint) DO UPDATE SET data=excluded.data,muted=excluded.muted",params![sub.endpoint,serde_json::to_string(sub)?,muted])?;
+        self.0.execute(
+            "INSERT INTO devices VALUES(?, ?, ?)
+             ON CONFLICT(endpoint) DO UPDATE SET data = excluded.data, muted = excluded.muted",
+            params![sub.endpoint, serde_json::to_string(sub)?, muted],
+        )?;
         Ok(())
     }
+
     pub fn forget(&self, endpoint: &str) -> Result<()> {
         self.0
             .execute("DELETE FROM devices WHERE endpoint=?", [endpoint])?;
         Ok(())
     }
+
     pub fn devices(&self) -> Result<Vec<BrowserSubscription>> {
         let mut s = self.0.prepare("SELECT data FROM devices")?;
         s.query_map([], |r| r.get::<_, String>(0))?
             .map(|r| Ok(serde_json::from_str(&r?)?))
             .collect()
     }
+
+    /// Pick one due (alarm, device) pair. A retry never requeues other devices.
     pub fn next(&self, now: i64, late: i64) -> Result<Option<Job>> {
-        let mut s=self.0.prepare("SELECT a.id,a.uid,a.occurrence,a.fire,a.start,a.title,a.anchor,a.all_day,d.data FROM alarms a CROSS JOIN devices d LEFT JOIN attempts t ON t.alarm=a.id AND t.endpoint=d.endpoint WHERE a.fire BETWEEN ? AND ? AND NOT d.muted AND coalesce(t.done,0)=0 AND coalesce(t.retry,0)<=? ORDER BY a.fire,a.id LIMIT 1")?;
+        let mut s = self.0.prepare(
+            "SELECT a.id, a.uid, a.occurrence, a.fire, a.start, a.title, a.anchor, a.all_day, d.data
+             FROM alarms a
+             CROSS JOIN devices d
+             LEFT JOIN attempts t ON t.alarm = a.id AND t.endpoint = d.endpoint
+             WHERE a.fire BETWEEN ? AND ?
+               AND NOT d.muted
+               AND coalesce(t.done, 0) = 0
+               AND coalesce(t.retry, 0) <= ?
+             ORDER BY a.fire, a.id
+             LIMIT 1",
+        )?;
         let row = s
             .query_row(params![now - late, now, now], |r| {
                 Ok((
@@ -190,9 +274,16 @@ CREATE TABLE IF NOT EXISTS attempts(alarm INTEGER NOT NULL REFERENCES alarms ON 
         })
         .transpose()
     }
+
     pub fn record(&self, j: &Job, ok: bool, retry: i64) -> Result<()> {
         // Sync or unsubscribe may have removed this job while the push was in flight.
-        self.0.execute("INSERT INTO attempts SELECT a.id,d.endpoint,?,? FROM alarms a,devices d WHERE a.id=? AND d.endpoint=? ON CONFLICT(alarm,endpoint) DO UPDATE SET done=excluded.done,retry=excluded.retry",params![ok,retry,j.id,j.sub.endpoint])?;
+        self.0.execute(
+            "INSERT INTO attempts
+             SELECT a.id, d.endpoint, ?, ? FROM alarms a, devices d
+             WHERE a.id = ? AND d.endpoint = ?
+             ON CONFLICT(alarm, endpoint) DO UPDATE SET done = excluded.done, retry = excluded.retry",
+            params![ok, retry, j.id, j.sub.endpoint],
+        )?;
         Ok(())
     }
 }

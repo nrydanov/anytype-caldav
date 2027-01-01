@@ -1,8 +1,10 @@
 //! CLI adapter: environment, config, listener and lifetime belong here.
+
 use anyhow::{Context, Result, ensure};
 use caldav_gateway::{Gateway, GatewayConfig, discover};
 use serde::Deserialize;
 use std::{sync::Arc, time::Duration};
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileConfig {
@@ -13,12 +15,14 @@ struct FileConfig {
     #[serde(flatten)]
     gateway: GatewayConfig,
 }
+
 fn secret(name: &str) -> Result<String> {
     std::env::var(name)
         .ok()
         .filter(|v| !v.is_empty())
         .with_context(|| format!("missing secret {name}"))
 }
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
@@ -66,12 +70,16 @@ async fn main() -> Result<()> {
         gateway.router(&secret("CALDAV_GATEWAY_PASSWORD")?)?
     };
     let listener = tokio::net::TcpListener::bind(c.listen).await?;
-    tokio::select! {result=gateway.run(Duration::from_secs(c.poll_seconds))=>result,result=axum::serve(listener,router).into_future()=>Ok(result?)}
+    tokio::select! {
+        result = gateway.run(Duration::from_secs(c.poll_seconds)) => result,
+        result = axum::serve(listener, router).into_future() => Ok(result?),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn cli_keeps_the_original_flat_toml() {
         let example = include_str!("../config.example.toml");

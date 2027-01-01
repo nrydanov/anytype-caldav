@@ -1,3 +1,5 @@
+//! Single-owner HTTP adapter: DAV discovery, proxy requests and Web Push subscriptions.
+
 use crate::{
     Gateway,
     dav::{self, LOCAL},
@@ -17,12 +19,15 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, atomic::Ordering};
 use subtle::ConstantTimeEq;
+
 const MAX: usize = 2 * 1024 * 1024;
+
 #[derive(Clone)]
 struct Http {
     gateway: Arc<Gateway>,
     auth: Option<[u8; 32]>,
 }
+
 pub(crate) fn router(gateway: Arc<Gateway>, password: &str) -> Router {
     let basic =
         base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", gateway.owner, password));
@@ -32,12 +37,14 @@ pub(crate) fn router(gateway: Arc<Gateway>, password: &str) -> Router {
     };
     Router::new().fallback(handle).with_state(app)
 }
+
 pub(crate) fn upstream_router(gateway: Arc<Gateway>) -> Router {
     Router::new().fallback(handle).with_state(Http {
         gateway,
         auth: None,
     })
 }
+
 fn for_account(header: &axum::http::HeaderValue, account: &str) -> bool {
     header
         .to_str()
@@ -51,6 +58,7 @@ fn for_account(header: &axum::http::HeaderValue, account: &str) -> bool {
                 .is_some_and(|i| &pair[..i] == account.as_bytes() && pair.len() > i + 1)
         })
 }
+
 async fn handle(State(http): State<Http>, req: Request) -> Response {
     let app = http.gateway;
     let path = req.uri().path().to_owned();
@@ -60,7 +68,7 @@ async fn handle(State(http): State<Http>, req: Request) -> Response {
     }
     if path == "/push/key" && method == Method::GET {
         return match app.public_key() {
-            Some(key) => Json(serde_json::json!({"publicKey":key})).into_response(),
+            Some(key) => Json(serde_json::json!({"publicKey": key})).into_response(),
             _ => StatusCode::NOT_FOUND.into_response(),
         };
     }
@@ -81,8 +89,9 @@ async fn handle(State(http): State<Http>, req: Request) -> Response {
                     Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
                 }
             } else {
+                // The resource handler forwards this credential, never the poller's password.
                 true
-            } // The resource handler forwards this very credential, never the poller's password.
+            }
         }
         _ => false,
     };
@@ -139,6 +148,7 @@ async fn handle(State(http): State<Http>, req: Request) -> Response {
         }
     }
 }
+
 #[derive(Deserialize)]
 struct Registration {
     #[serde(flatten)]
@@ -146,6 +156,7 @@ struct Registration {
     #[serde(default)]
     muted: Vec<String>,
 }
+
 async fn push_api(a: &Gateway, path: &str, body: &[u8]) -> Response {
     let Some(p) = &a.transport else {
         return StatusCode::NOT_FOUND.into_response();
@@ -204,13 +215,17 @@ async fn push_api(a: &Gateway, path: &str, body: &[u8]) -> Response {
             };
             (
                 status,
-                Json(serde_json::json!({"delivered":delivered,"subscriptions":devices.len()})),
+                Json(serde_json::json!({
+                    "delivered": delivered,
+                    "subscriptions": devices.len(),
+                })),
             )
                 .into_response()
         }
         _ => StatusCode::NOT_FOUND.into_response(),
     }
 }
+
 pub(crate) fn valid_device(s: &BrowserSubscription) -> bool {
     let Ok(u) = s.endpoint.parse::<Url>() else {
         return false;
@@ -231,6 +246,7 @@ pub(crate) fn valid_device(s: &BrowserSubscription) -> bool {
             .is_ok_and(|k| k.len() == 65 && k[0] == 4)
         && b64.decode(&s.keys.auth).is_ok_and(|k| k.len() == 16)
 }
+
 fn xml(status: StatusCode, body: String) -> Response {
     (
         status,
@@ -239,6 +255,7 @@ fn xml(status: StatusCode, body: String) -> Response {
     )
         .into_response()
 }
+
 fn discovery(path: &str) -> Response {
     let kind = if path == "/dav/principal/" {
         "principal"
@@ -248,10 +265,27 @@ fn discovery(path: &str) -> Response {
     xml(
         StatusCode::MULTI_STATUS,
         format!(
-            r#"<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:href>{path}</d:href><d:propstat><d:prop><d:resourcetype><d:{kind}/></d:resourcetype><d:current-user-principal><d:href>/dav/principal/</d:href></d:current-user-principal><c:calendar-home-set><d:href>/dav/calendars/</d:href></c:calendar-home-set></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#
+            "<d:multistatus xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\">\
+                <d:response>\
+                    <d:href>{path}</d:href>\
+                    <d:propstat>\
+                        <d:prop>\
+                            <d:resourcetype><d:{kind}/></d:resourcetype>\
+                            <d:current-user-principal>\
+                                <d:href>/dav/principal/</d:href>\
+                            </d:current-user-principal>\
+                            <c:calendar-home-set>\
+                                <d:href>/dav/calendars/</d:href>\
+                            </c:calendar-home-set>\
+                        </d:prop>\
+                        <d:status>HTTP/1.1 200 OK</d:status>\
+                    </d:propstat>\
+                </d:response>\
+            </d:multistatus>"
         ),
     )
 }
+
 async fn dav_api(
     a: &Gateway,
     path: &str,

@@ -3,29 +3,52 @@ use axum::{Router, body::to_bytes, extract::Request, http::StatusCode, response:
 use calendar_web_push::{BrowserSubscription, SubscriptionKeys};
 use chrono::{DateTime, Duration as Delta};
 use std::sync::atomic::AtomicBool;
+
 fn event(start: &str, more: &str) -> String {
     format!(
-        "BEGIN:VEVENT\r\nUID:event1\r\nSUMMARY:Review\r\nDTSTART:{start}\r\n{more}BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\nEND:VEVENT\r\n"
+        "BEGIN:VEVENT\r\n\
+        UID:event1\r\n\
+        SUMMARY:Review\r\n\
+        DTSTART:{start}\r\n\
+        {more}BEGIN:VALARM\r\n\
+        ACTION:DISPLAY\r\n\
+        TRIGGER:-PT5M\r\n\
+        END:VALARM\r\n\
+        END:VEVENT\r\n"
     )
 }
+
 fn calendar(events: &str) -> String {
     format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n{events}END:VCALENDAR\r\n")
 }
+
 fn date(s: &str) -> DateTime<Utc> {
     s.parse().unwrap()
 }
+
 fn status(body: String) -> String {
     format!(
         "<d:multistatus xmlns:d=\"DAV:\" xmlns:c=\"{}\">{body}</d:multistatus>",
         dav::CAL
     )
 }
+
 fn report(ics: &str) -> String {
     status(format!(
-        "<d:response><d:href>/work/e.ics</d:href><d:propstat><d:prop><d:getetag>\"one\"</d:getetag><c:calendar-data>{}</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
+        "<d:response>\
+            <d:href>/work/e.ics</d:href>\
+            <d:propstat>\
+                <d:prop>\
+                    <d:getetag>\"one\"</d:getetag>\
+                    <c:calendar-data>{}</c:calendar-data>\
+                </d:prop>\
+                <d:status>HTTP/1.1 200 OK</d:status>\
+            </d:propstat>\
+        </d:response>",
         dav::escape(ics)
     ))
 }
+
 fn sub(key: &str) -> BrowserSubscription {
     BrowserSubscription {
         endpoint: format!("https://fcm.googleapis.com/{key}"),
@@ -35,6 +58,7 @@ fn sub(key: &str) -> BrowserSubscription {
         },
     }
 }
+
 #[test]
 fn exceptions_move_and_cancel_only_their_own_occurrence() {
     let mut events = event(
@@ -42,7 +66,11 @@ fn exceptions_move_and_cancel_only_their_own_occurrence() {
         "RRULE:FREQ=DAILY;COUNT=5\r\nEXDATE:20261202T100000Z\r\n",
     );
     events += &event("20261203T110000Z", "RECURRENCE-ID:20261203T100000Z\r\n");
-    events += "BEGIN:VEVENT\r\nUID:event1\r\nRECURRENCE-ID:20261204T100000Z\r\nSTATUS:CANCELLED\r\nEND:VEVENT\r\n";
+    events += "BEGIN:VEVENT\r\n\
+        UID:event1\r\n\
+        RECURRENCE-ID:20261204T100000Z\r\n\
+        STATUS:CANCELLED\r\n\
+        END:VEVENT\r\n";
     let mut times = schedule::alarms(
         &calendar(&events),
         chrono_tz::UTC,
@@ -64,6 +92,7 @@ fn exceptions_move_and_cancel_only_their_own_occurrence() {
         .map(|s| date(s).timestamp())
     );
 }
+
 #[test]
 fn timezone_and_absent_alarms() {
     let e = event("20261201T100000", "").replace("DTSTART:", "DTSTART;TZID=Europe/Berlin:");
@@ -94,6 +123,7 @@ async fn serve(router: Router) -> (Url, tokio::task::JoinHandle<()>) {
     let task = tokio::spawn(async move { axum::serve(l, router).await.unwrap() });
     (u, task)
 }
+
 fn app(dir: &std::path::Path, url: Url) -> Gateway {
     Gateway {
         dav: dav::Dav::new(url, "user".into(), "upstream".into(), None).unwrap(),
@@ -108,6 +138,7 @@ fn app(dir: &std::path::Path, url: Url) -> Gateway {
         ready: AtomicBool::new(false),
     }
 }
+
 #[tokio::test]
 async fn sync_then_dispatch_offline_after_move_failure_and_restart() {
     let at = Utc::now();
@@ -153,7 +184,13 @@ async fn sync_then_dispatch_offline_after_move_failure_and_restart() {
             .is_none()
     );
     let due = (at + Delta::minutes(5)).timestamp();
-    *current.lock().unwrap()=status("<d:response><d:href>/work/e.ics</d:href><d:status>HTTP/1.1 503 Busy</d:status></d:response>".into());
+    *current.lock().unwrap() = status(
+        "<d:response>\
+            <d:href>/work/e.ics</d:href>\
+            <d:status>HTTP/1.1 503 Busy</d:status>\
+        </d:response>"
+            .into(),
+    );
     assert!(a.sync_once().await.is_err());
     server.abort();
     drop(a);
@@ -190,6 +227,7 @@ async fn sync_then_dispatch_offline_after_move_failure_and_restart() {
     assert_eq!(tries, 1);
     assert!(a.db().unwrap().next(due + 61, 3600).unwrap().is_none());
 }
+
 #[tokio::test]
 async fn dav_proxy_preserves_conflicts_and_rewrites_multiget_both_ways() {
     let (upstream, _u) = serve(Router::new().fallback(|req: Request| async move {
@@ -245,7 +283,17 @@ async fn dav_proxy_preserves_conflicts_and_rewrites_multiget_both_ways() {
             .status(),
         412
     );
-    let response=client.request(reqwest::Method::from_bytes(b"REPORT").unwrap(),url).basic_auth("owner",Some("pass")).body("<c:calendar-multiget xmlns:c=\"urn:ietf:params:xml:ns:caldav\" xmlns:d=\"DAV:\"><d:href>/dav/calendars/work/e.ics</d:href></c:calendar-multiget>").send().await.unwrap();
+    let response = client
+        .request(reqwest::Method::from_bytes(b"REPORT").unwrap(), url)
+        .basic_auth("owner", Some("pass"))
+        .body(
+            "<c:calendar-multiget xmlns:c=\"urn:ietf:params:xml:ns:caldav\" xmlns:d=\"DAV:\">\
+                <d:href>/dav/calendars/work/e.ics</d:href>\
+            </c:calendar-multiget>",
+        )
+        .send()
+        .await
+        .unwrap();
     assert_eq!(response.status(), 207);
     assert!(
         response
@@ -265,12 +313,47 @@ async fn sync_token_unchanged_deleted_and_invalidated() {
     let fmt = (now + Delta::minutes(5))
         .format("%Y%m%dT%H%M%SZ")
         .to_string();
-    let(up,_server)=serve(Router::new().fallback(move |req:Request|{ let i=steps.fetch_add(1,Ordering::Relaxed);let body=report(&calendar(&event(&fmt,"")));async move {let b=to_bytes(req.into_body(),4096).await.unwrap();let b=std::str::from_utf8(&b).unwrap();let reply=match i {
-        0=>{assert!(b.contains("<d:sync-token></d:sync-token>"));body.replace("</d:multistatus>","<d:sync-token>a</d:sync-token></d:multistatus>")},
-        1=>{assert!(b.contains("<d:sync-token>a</d:sync-token>"));status("<d:sync-token>b</d:sync-token>".into())},
-        2=>{assert!(b.contains("<d:sync-token>b</d:sync-token>"));status("<d:response><d:href>/work/e.ics</d:href><d:status>HTTP/1.1 404 Not Found</d:status></d:response><d:sync-token>c</d:sync-token>".into())},
-        3=>return StatusCode::FORBIDDEN.into_response(),
-        4=>{assert!(b.contains("calendar-query"));body},_=>panic!("unexpected REPORT")}; (StatusCode::MULTI_STATUS,reply).into_response()}})).await;
+    let (up, _server) = serve(Router::new().fallback(move |req: Request| {
+        let step = steps.fetch_add(1, Ordering::Relaxed);
+        let full = report(&calendar(&event(&fmt, "")));
+        async move {
+            let bytes = to_bytes(req.into_body(), 4096).await.unwrap();
+            let request = std::str::from_utf8(&bytes).unwrap();
+            let reply = match step {
+                0 => {
+                    assert!(request.contains("<d:sync-token></d:sync-token>"));
+                    full.replace(
+                        "</d:multistatus>",
+                        "<d:sync-token>a</d:sync-token></d:multistatus>",
+                    )
+                }
+                1 => {
+                    assert!(request.contains("<d:sync-token>a</d:sync-token>"));
+                    status("<d:sync-token>b</d:sync-token>".into())
+                }
+                2 => {
+                    assert!(request.contains("<d:sync-token>b</d:sync-token>"));
+                    status(
+                        "<d:response>\
+                            <d:href>/work/e.ics</d:href>\
+                            <d:status>HTTP/1.1 404 Not Found</d:status>\
+                        </d:response>\
+                        <d:sync-token>c</d:sync-token>"
+                            .into(),
+                    )
+                }
+                // A rejected token forces a full query in the same sync pass.
+                3 => return StatusCode::FORBIDDEN.into_response(),
+                4 => {
+                    assert!(request.contains("calendar-query"));
+                    full
+                }
+                _ => panic!("unexpected REPORT"),
+            };
+            (StatusCode::MULTI_STATUS, reply).into_response()
+        }
+    }))
+    .await;
     let dir = tempfile::tempdir().unwrap();
     let a = app(dir.path(), up.join("work/").unwrap());
     a.db().unwrap().register(&sub("mac"), false).unwrap();
@@ -304,7 +387,20 @@ async fn push_registration_requires_auth_ready_and_honors_mute() {
     let endpoint = "https://web.push.apple.com/example";
     let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
     let body = |muted: bool| {
-        serde_json::json!({"endpoint":endpoint,"keys":{"p256dh":b64.encode([4;65]),"auth":b64.encode([0;16])},"muted":if muted{vec!["https://local.example/dav/calendars/work/"]}else{vec![]}}).to_string()
+        let muted = if muted {
+            vec!["https://local.example/dav/calendars/work/"]
+        } else {
+            vec![]
+        };
+        serde_json::json!({
+            "endpoint": endpoint,
+            "keys": {
+                "p256dh": b64.encode([4; 65]),
+                "auth": b64.encode([0; 16]),
+            },
+            "muted": muted,
+        })
+        .to_string()
     };
     let post = |muted| {
         client
@@ -379,7 +475,16 @@ async fn push_registration_requires_auth_ready_and_honors_mute() {
 
 #[test]
 fn mixed_anytype_uses_only_open_task_absolute_alarms() {
-    let task = "BEGIN:VTODO\r\nUID:t1\r\nSUMMARY:Task\r\nDUE:20261201T120000Z\r\nSTATUS:NEEDS-ACTION\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER;VALUE=DATE-TIME:20261201T115500Z\r\nEND:VALARM\r\nEND:VTODO\r\n";
+    let task = "BEGIN:VTODO\r\n\
+        UID:t1\r\n\
+        SUMMARY:Task\r\n\
+        DUE:20261201T120000Z\r\n\
+        STATUS:NEEDS-ACTION\r\n\
+        BEGIN:VALARM\r\n\
+        ACTION:DISPLAY\r\n\
+        TRIGGER;VALUE=DATE-TIME:20261201T115500Z\r\n\
+        END:VALARM\r\n\
+        END:VTODO\r\n";
     let start = date("2026-12-01T00:00:00Z");
     let read = |ics: &str, mixed| {
         schedule::alarms_for_collection(
@@ -401,12 +506,36 @@ fn mixed_anytype_uses_only_open_task_absolute_alarms() {
 
 #[tokio::test]
 async fn upstream_auth_passes_client_secret_and_protects_local_apis() {
-    let (source,_s)=serve(Router::new().fallback(|req:Request| async move {
-        assert_ne!(req.headers()["authorization"],"Basic dXNlcjp1cHN0cmVhbQ==","must not use poller auth");
-        use base64::Engine;let expected=format!("Basic {}",base64::engine::general_purpose::STANDARD.encode("user:interactive"));
-        if req.headers()["authorization"]!=expected{return StatusCode::UNAUTHORIZED.into_response()}
-        match req.uri().path(){"/work/e.ics"=>(StatusCode::OK,"event").into_response(),"/"=>(StatusCode::MULTI_STATUS,status("<d:response><d:propstat><d:prop><d:current-user-principal><d:href>/principals/user</d:href></d:current-user-principal></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>".into())).into_response(),_=>StatusCode::NOT_FOUND.into_response()}
-    })).await;
+    use base64::Engine;
+
+    let (source, _s) = serve(Router::new().fallback(|req: Request| async move {
+        let auth = &req.headers()["authorization"];
+        assert_ne!(
+            auth, "Basic dXNlcjp1cHN0cmVhbQ==",
+            "must not use poller auth"
+        );
+        let expected = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("user:interactive")
+        );
+        if auth != expected.as_str() {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        match req.uri().path() {
+            "/work/e.ics" => (StatusCode::OK, "event").into_response(),
+            "/" => {
+                let principal = "<d:response><d:propstat>\
+                    <d:prop><d:current-user-principal>\
+                        <d:href>/principals/user</d:href>\
+                    </d:current-user-principal></d:prop>\
+                    <d:status>HTTP/1.1 200 OK</d:status>\
+                </d:propstat></d:response>";
+                (StatusCode::MULTI_STATUS, status(principal.into())).into_response()
+            }
+            _ => StatusCode::NOT_FOUND.into_response(),
+        }
+    }))
+    .await;
     let d = tempfile::tempdir().unwrap();
     let g = Arc::new(app(d.path(), source.join("work/").unwrap()));
     let (site, _g) = serve(g.upstream_auth_router()).await;
@@ -452,7 +581,14 @@ async fn reminder_text_uses_local_days_and_actual_dispatch_time() {
             .replace("event1", id)
             .replace("TRIGGER:-PT5M", "TRIGGER;VALUE=DATE-TIME:20261201T193000Z");
     }
-    events += "BEGIN:VTODO\r\nUID:task\r\nDUE;VALUE=DATE:20261201\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER;VALUE=DATE-TIME:20261201T193000Z\r\nEND:VALARM\r\nEND:VTODO\r\n";
+    events += "BEGIN:VTODO\r\n\
+        UID:task\r\n\
+        DUE;VALUE=DATE:20261201\r\n\
+        BEGIN:VALARM\r\n\
+        ACTION:DISPLAY\r\n\
+        TRIGGER;VALUE=DATE-TIME:20261201T193000Z\r\n\
+        END:VALARM\r\n\
+        END:VTODO\r\n";
     let alarms =
         schedule::alarms_for_collection(&calendar(&events), g.tz, now - Delta::hours(1), now, true)
             .unwrap();

@@ -1,4 +1,5 @@
-//! Normalize a complete VEVENT resource into concrete alarms. No network or SQL.
+//! Expand iCalendar events and optional Anytype tasks into concrete alarms. No network or SQL.
+
 use anyhow::{Context, Result, anyhow, ensure};
 use calendar_text::ReminderAnchor;
 use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, TimeZone, Utc};
@@ -16,12 +17,15 @@ pub struct Alarm {
     pub anchor: ReminderAnchor,
     pub all_day: bool,
 }
+
 fn prop<'a>(props: &'a [Property], name: &str) -> Option<&'a Property> {
     props.iter().find(|p| p.name.eq_ignore_ascii_case(name))
 }
+
 fn value(p: &Property) -> Result<&str> {
     p.value.as_deref().context("missing ICS value")
 }
+
 fn param<'a>(p: &'a Property, name: &str) -> Option<&'a str> {
     p.params
         .as_ref()?
@@ -31,6 +35,7 @@ fn param<'a>(p: &'a Property, name: &str) -> Option<&'a str> {
         .first()
         .map(String::as_str)
 }
+
 fn date(p: &Property, s: &str, fallback: Tz) -> Result<DateTime<Tz>> {
     let tz = if s.ends_with('Z') {
         chrono_tz::UTC
@@ -50,13 +55,14 @@ fn date(p: &Property, s: &str, fallback: Tz) -> Result<DateTime<Tz>> {
         .earliest()
         .context("nonexistent calendar time")
 }
+
 fn duration(s: &str) -> Result<Duration> {
     let d = s
         .trim_start_matches(['+', '-'])
         .parse::<iso8601::Duration>()
         .map_err(|_| anyhow!("unsupported duration"))?;
     ensure!(
-        !matches!(d,iso8601::Duration::YMDHMS{year,month,..} if year!=0 || month!=0),
+        !matches!(d, iso8601::Duration::YMDHMS { year, month, .. } if year != 0 || month != 0),
         "unsupported calendar duration"
     );
     let d = Duration::from_std(d.into())?;
@@ -66,6 +72,7 @@ fn duration(s: &str) -> Result<Duration> {
     );
     Ok(if s.starts_with('-') { -d } else { d })
 }
+
 fn cancelled(e: &IcalEvent) -> bool {
     prop(&e.properties, "STATUS")
         .and_then(|p| p.value.as_deref())
@@ -76,6 +83,7 @@ fn cancelled(e: &IcalEvent) -> bool {
 pub fn alarms(ics: &str, tz: Tz, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Vec<Alarm>> {
     alarms_for_collection(ics, tz, from, to, false)
 }
+
 pub fn alarms_for_collection(
     ics: &str,
     tz: Tz,
@@ -86,6 +94,8 @@ pub fn alarms_for_collection(
     let mut parser = ical::IcalParser::new(ics.as_bytes());
     let cal = parser.next().context("empty ICS")??;
     ensure!(parser.next().is_none(), "multiple VCALENDAR resources");
+    // An exception replaces the original occurrence even when it is cancelled
+    // or has no alarms. Collect all exceptions before expanding the series.
     let mut overrides = HashSet::new();
     for e in &cal.events {
         if let Some(r) = prop(&e.properties, "RECURRENCE-ID") {
